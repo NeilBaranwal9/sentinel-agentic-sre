@@ -71,3 +71,27 @@ def wrap_untrusted_data(source: str, content: str, max_len: int = 8000) -> str:
         f"{sanitized}\n"
         f"</untrusted_telemetry_data>"
     )
+
+
+_SECRET_TOKEN_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"gh[pousr]_[A-Za-z0-9_]{12,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{12,}"),
+    re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+"),
+    re.compile(r"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}"),
+    re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
+    re.compile(r"Bearer\s+[A-Za-z0-9._-]{12,}", re.IGNORECASE),
+]
+
+
+def redact_secrets(raw: str, extra_secrets: list[str] | None = None) -> str:
+    """Redact API keys, webhook URLs, and bearer tokens before logging or persisting."""
+    out = raw
+    for pattern in _SECRET_TOKEN_PATTERNS:
+        out = pattern.sub("[REDACTED_SECRET]", out)
+    if extra_secrets:
+        for secret in extra_secrets:
+            clean = secret.strip()
+            if len(clean) >= 6:
+                out = out.replace(clean, "[REDACTED_SECRET]")
+    return out

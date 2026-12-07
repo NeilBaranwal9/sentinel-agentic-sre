@@ -14,8 +14,15 @@ from sqlalchemy.engine import Engine
 from sentinel_agent.schemas import (
     ApprovalDecisionRequest,
     AuditEvent,
+    ExecutionAuditEvent,
+    ExecutionRecord,
+    GitHubPRRecord,
     IncidentRecord,
     IncidentSummary,
+    NotificationDelivery,
+    PostmortemRecord,
+    RemediationDecisionRequest,
+    RemediationProposal,
     utc_now,
 )
 
@@ -46,6 +53,88 @@ audit_events_table = Table(
     Column("action", String(64), nullable=False),
     Column("detail", Text, nullable=False),
     Column("timestamp", DateTime(timezone=True), index=True, nullable=False),
+)
+
+remediations_table = Table(
+    "remediations",
+    metadata,
+    Column("proposal_id", String(64), primary_key=True),
+    Column("incident_id", String(64), index=True, nullable=False),
+    Column("status", String(32), index=True, nullable=False),
+    Column("proposal_hash", String(64), nullable=False),
+    Column("created_at", DateTime(timezone=True), index=True, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("payload_json", Text, nullable=False),
+)
+
+github_prs_table = Table(
+    "github_prs",
+    metadata,
+    Column("pr_id", String(64), primary_key=True),
+    Column("proposal_id", String(64), index=True, nullable=False),
+    Column("incident_id", String(64), index=True, nullable=False),
+    Column("repo", String(256), nullable=False),
+    Column("branch", String(256), nullable=False),
+    Column("pr_number", Integer, nullable=False),
+    Column("status", String(32), nullable=False),
+    Column("created_at", DateTime(timezone=True), index=True, nullable=False),
+    Column("payload_json", Text, nullable=False),
+)
+
+notification_deliveries_table = Table(
+    "notification_deliveries",
+    metadata,
+    Column("delivery_id", String(64), primary_key=True),
+    Column("incident_id", String(64), index=True, nullable=False),
+    Column("channel", String(32), index=True, nullable=False),
+    Column("event_type", String(64), nullable=False),
+    Column("idempotency_key", String(128), unique=True, nullable=False),
+    Column("status", String(32), nullable=False),
+    Column("created_at", DateTime(timezone=True), index=True, nullable=False),
+    Column("payload_json", Text, nullable=False),
+)
+
+execution_requests_table = Table(
+    "execution_requests",
+    metadata,
+    Column("execution_id", String(64), primary_key=True),
+    Column("incident_id", String(64), index=True, nullable=False),
+    Column("action_type", String(64), nullable=False),
+    Column("status", String(32), index=True, nullable=False),
+    Column("action_hash", String(64), nullable=False),
+    Column("idempotency_key", String(128), unique=True, nullable=False),
+    Column("created_at", DateTime(timezone=True), index=True, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("payload_json", Text, nullable=False),
+)
+
+used_approval_nonces_table = Table(
+    "used_approval_nonces",
+    metadata,
+    Column("nonce", String(128), primary_key=True),
+    Column("execution_id", String(64), nullable=False),
+    Column("used_at", DateTime(timezone=True), nullable=False),
+)
+
+execution_audit_events_table = Table(
+    "execution_audit_events",
+    metadata,
+    Column("event_id", String(64), primary_key=True),
+    Column("execution_id", String(64), index=True, nullable=False),
+    Column("incident_id", String(64), index=True, nullable=False),
+    Column("actor", String(128), nullable=False),
+    Column("stage", String(64), nullable=False),
+    Column("detail", Text, nullable=False),
+    Column("timestamp", DateTime(timezone=True), index=True, nullable=False),
+)
+
+postmortems_table = Table(
+    "postmortems",
+    metadata,
+    Column("postmortem_id", String(64), primary_key=True),
+    Column("incident_id", String(64), index=True, nullable=False),
+    Column("created_at", DateTime(timezone=True), index=True, nullable=False),
+    Column("payload_json", Text, nullable=False),
 )
 
 
@@ -363,3 +452,400 @@ class IncidentStore:
                 )
             )
             return record, event
+
+    # --- Sentinel 2.0 Persistence Helpers ---
+
+    def save_remediation(self, proposal: RemediationProposal) -> RemediationProposal:
+        """Insert or update a validated remediation proposal."""
+        proposal.updated_at = utc_now()
+        payload = proposal.model_dump_json()
+        with self._engine.begin() as conn:
+            exists = conn.execute(
+                select(remediations_table.c.proposal_id).where(
+                    remediations_table.c.proposal_id == proposal.proposal_id
+                )
+            ).first()
+            if exists is None:
+                conn.execute(
+                    remediations_table.insert().values(
+                        proposal_id=proposal.proposal_id,
+                        incident_id=proposal.incident_id,
+                        status=proposal.status,
+                        proposal_hash=proposal.proposal_hash,
+                        created_at=proposal.created_at,
+                        updated_at=proposal.updated_at,
+                        payload_json=payload,
+                    )
+                )
+            else:
+                conn.execute(
+                    remediations_table.update()
+                    .where(remediations_table.c.proposal_id == proposal.proposal_id)
+                    .values(
+                        status=proposal.status,
+                        proposal_hash=proposal.proposal_hash,
+                        updated_at=proposal.updated_at,
+                        payload_json=payload,
+                    )
+                )
+        return proposal
+
+    def get_remediation(self, proposal_id: str) -> RemediationProposal | None:
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(remediations_table.c.payload_json).where(
+                    remediations_table.c.proposal_id == proposal_id
+                )
+            ).first()
+        return RemediationProposal.model_validate_json(row[0]) if row else None
+
+    def get_latest_remediation_for_incident(self, incident_id: str) -> RemediationProposal | None:
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(remediations_table.c.payload_json)
+                .where(remediations_table.c.incident_id == incident_id)
+                .order_by(remediations_table.c.created_at.desc())
+                .limit(1)
+            ).first()
+        return RemediationProposal.model_validate_json(row[0]) if row else None
+
+    def list_remediations(
+        self, incident_id: str | None = None, limit: int = 50
+    ) -> list[RemediationProposal]:
+        bounded = max(1, min(limit, 200))
+        with self._engine.connect() as conn:
+            stmt = select(remediations_table.c.payload_json)
+            if incident_id:
+                stmt = stmt.where(remediations_table.c.incident_id == incident_id)
+            rows = conn.execute(
+                stmt.order_by(remediations_table.c.created_at.desc()).limit(bounded)
+            ).fetchall()
+        return [RemediationProposal.model_validate_json(str(r[0])) for r in rows]
+
+    def decide_remediation(
+        self,
+        proposal_id: str,
+        decision: RemediationDecisionRequest,
+        approved: bool,
+    ) -> RemediationProposal:
+        action = "remediation_approved" if approved else "remediation_rejected"
+        with self._engine.begin() as conn:
+            row = conn.execute(
+                select(remediations_table.c.payload_json).where(
+                    remediations_table.c.proposal_id == proposal_id
+                )
+            ).first()
+            if row is None:
+                raise LookupError(f"Remediation proposal '{proposal_id}' not found.")
+            proposal = RemediationProposal.model_validate_json(row[0])
+            if (
+                decision.expected_proposal_hash
+                and decision.expected_proposal_hash != proposal.proposal_hash
+            ):
+                raise ValueError(
+                    "Proposal integrity check failed: hash mismatch (proposal was modified)."
+                )
+            if approved and not proposal.validation_passed:
+                raise ValueError(
+                    "Cannot approve a remediation proposal whose validation suite failed."
+                )
+            if proposal.status in ("approved", "rejected", "pr_opened"):
+                raise ValueError(
+                    f"Remediation '{proposal_id}' already finalized as '{proposal.status}'."
+                )
+            proposal.status = "approved" if approved else "rejected"
+            proposal.approved_by = decision.actor
+            proposal.decision_comment = decision.comment
+            proposal.updated_at = utc_now()
+            conn.execute(
+                remediations_table.update()
+                .where(remediations_table.c.proposal_id == proposal_id)
+                .values(
+                    status=proposal.status,
+                    updated_at=proposal.updated_at,
+                    payload_json=proposal.model_dump_json(),
+                )
+            )
+            conn.execute(
+                audit_events_table.insert().values(
+                    event_id=f"evt-{uuid.uuid4().hex[:12]}",
+                    incident_id=proposal.incident_id,
+                    actor=decision.actor,
+                    action=action,
+                    detail=json.dumps(
+                        {
+                            "proposal_id": proposal_id,
+                            "proposal_hash": proposal.proposal_hash,
+                            "comment": decision.comment,
+                        }
+                    ),
+                    timestamp=utc_now(),
+                )
+            )
+            return proposal
+
+    def save_github_pr(self, pr: GitHubPRRecord) -> GitHubPRRecord:
+        with self._engine.begin() as conn:
+            conn.execute(
+                github_prs_table.insert().values(
+                    pr_id=pr.pr_id,
+                    proposal_id=pr.proposal_id,
+                    incident_id=pr.incident_id,
+                    repo=pr.repo,
+                    branch=pr.branch,
+                    pr_number=pr.pr_number,
+                    status=pr.pr_status,
+                    created_at=pr.created_at,
+                    payload_json=pr.model_dump_json(),
+                )
+            )
+        return pr
+
+    def list_github_prs(
+        self, incident_id: str | None = None, limit: int = 50
+    ) -> list[GitHubPRRecord]:
+        with self._engine.connect() as conn:
+            stmt = select(github_prs_table.c.payload_json)
+            if incident_id:
+                stmt = stmt.where(github_prs_table.c.incident_id == incident_id)
+            rows = conn.execute(
+                stmt.order_by(github_prs_table.c.created_at.desc()).limit(limit)
+            ).fetchall()
+        return [GitHubPRRecord.model_validate_json(str(r[0])) for r in rows]
+
+    def get_delivery_by_idempotency_key(self, key: str) -> NotificationDelivery | None:
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(notification_deliveries_table.c.payload_json).where(
+                    notification_deliveries_table.c.idempotency_key == key
+                )
+            ).first()
+        return NotificationDelivery.model_validate_json(row[0]) if row else None
+
+    def save_delivery(self, delivery: NotificationDelivery) -> NotificationDelivery:
+        with self._engine.begin() as conn:
+            exists = conn.execute(
+                select(notification_deliveries_table.c.delivery_id).where(
+                    notification_deliveries_table.c.idempotency_key == delivery.idempotency_key
+                )
+            ).first()
+            if exists is None:
+                conn.execute(
+                    notification_deliveries_table.insert().values(
+                        delivery_id=delivery.delivery_id,
+                        incident_id=delivery.incident_id,
+                        channel=delivery.channel,
+                        event_type=delivery.event_type,
+                        idempotency_key=delivery.idempotency_key,
+                        status=delivery.status,
+                        created_at=delivery.created_at,
+                        payload_json=delivery.model_dump_json(),
+                    )
+                )
+            else:
+                conn.execute(
+                    notification_deliveries_table.update()
+                    .where(
+                        notification_deliveries_table.c.idempotency_key == delivery.idempotency_key
+                    )
+                    .values(status=delivery.status, payload_json=delivery.model_dump_json())
+                )
+        return delivery
+
+    def list_deliveries(
+        self, incident_id: str | None = None, limit: int = 100
+    ) -> list[NotificationDelivery]:
+        with self._engine.connect() as conn:
+            stmt = select(notification_deliveries_table.c.payload_json)
+            if incident_id:
+                stmt = stmt.where(notification_deliveries_table.c.incident_id == incident_id)
+            rows = conn.execute(
+                stmt.order_by(notification_deliveries_table.c.created_at.desc()).limit(limit)
+            ).fetchall()
+        return [NotificationDelivery.model_validate_json(str(r[0])) for r in rows]
+
+    def save_execution(self, rec: ExecutionRecord) -> ExecutionRecord:
+        rec.updated_at = utc_now()
+        payload = rec.model_dump_json()
+        with self._engine.begin() as conn:
+            exists = conn.execute(
+                select(execution_requests_table.c.execution_id).where(
+                    execution_requests_table.c.execution_id == rec.execution_id
+                )
+            ).first()
+            if exists is None:
+                conn.execute(
+                    execution_requests_table.insert().values(
+                        execution_id=rec.execution_id,
+                        incident_id=rec.incident_id,
+                        action_type=rec.action_type,
+                        status=rec.status,
+                        action_hash=rec.action_hash,
+                        idempotency_key=rec.idempotency_key,
+                        created_at=rec.created_at,
+                        updated_at=rec.updated_at,
+                        payload_json=payload,
+                    )
+                )
+            else:
+                conn.execute(
+                    execution_requests_table.update()
+                    .where(execution_requests_table.c.execution_id == rec.execution_id)
+                    .values(
+                        status=rec.status,
+                        updated_at=rec.updated_at,
+                        payload_json=payload,
+                    )
+                )
+        return rec
+
+    def get_execution(self, execution_id: str) -> ExecutionRecord | None:
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(execution_requests_table.c.payload_json).where(
+                    execution_requests_table.c.execution_id == execution_id
+                )
+            ).first()
+        return ExecutionRecord.model_validate_json(row[0]) if row else None
+
+    def get_execution_by_idempotency_key(self, key: str) -> ExecutionRecord | None:
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(execution_requests_table.c.payload_json).where(
+                    execution_requests_table.c.idempotency_key == key
+                )
+            ).first()
+        return ExecutionRecord.model_validate_json(row[0]) if row else None
+
+    def list_executions(
+        self, incident_id: str | None = None, limit: int = 50
+    ) -> list[ExecutionRecord]:
+        with self._engine.connect() as conn:
+            stmt = select(execution_requests_table.c.payload_json)
+            if incident_id:
+                stmt = stmt.where(execution_requests_table.c.incident_id == incident_id)
+            rows = conn.execute(
+                stmt.order_by(execution_requests_table.c.created_at.desc()).limit(limit)
+            ).fetchall()
+        return [ExecutionRecord.model_validate_json(str(r[0])) for r in rows]
+
+    def consume_approval_nonce(self, nonce: str, execution_id: str) -> bool:
+        """Atomically record a single-use approval nonce; return False if replayed."""
+        with self._engine.begin() as conn:
+            existing = conn.execute(
+                select(used_approval_nonces_table.c.nonce).where(
+                    used_approval_nonces_table.c.nonce == nonce
+                )
+            ).first()
+            if existing is not None:
+                return False
+            conn.execute(
+                used_approval_nonces_table.insert().values(
+                    nonce=nonce,
+                    execution_id=execution_id,
+                    used_at=utc_now(),
+                )
+            )
+            return True
+
+    def append_execution_audit(
+        self,
+        execution_id: str,
+        incident_id: str,
+        actor: str,
+        stage: str,
+        detail: str,
+    ) -> ExecutionAuditEvent:
+        ev = ExecutionAuditEvent(
+            event_id=f"xevt-{uuid.uuid4().hex[:12]}",
+            execution_id=execution_id,
+            incident_id=incident_id,
+            actor=actor,
+            stage=stage,
+            detail=detail,
+            timestamp=utc_now(),
+        )
+        with self._engine.begin() as conn:
+            conn.execute(
+                execution_audit_events_table.insert().values(
+                    event_id=ev.event_id,
+                    execution_id=ev.execution_id,
+                    incident_id=ev.incident_id,
+                    actor=ev.actor,
+                    stage=ev.stage,
+                    detail=ev.detail,
+                    timestamp=ev.timestamp,
+                )
+            )
+        return ev
+
+    def list_execution_audit(self, execution_id: str) -> list[ExecutionAuditEvent]:
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                select(
+                    execution_audit_events_table.c.event_id,
+                    execution_audit_events_table.c.execution_id,
+                    execution_audit_events_table.c.incident_id,
+                    execution_audit_events_table.c.actor,
+                    execution_audit_events_table.c.stage,
+                    execution_audit_events_table.c.detail,
+                    execution_audit_events_table.c.timestamp,
+                )
+                .where(execution_audit_events_table.c.execution_id == execution_id)
+                .order_by(execution_audit_events_table.c.timestamp.asc())
+            ).fetchall()
+        return [
+            ExecutionAuditEvent(
+                event_id=r[0],
+                execution_id=r[1],
+                incident_id=r[2],
+                actor=r[3],
+                stage=r[4],
+                detail=r[5],
+                timestamp=r[6],
+            )
+            for r in rows
+        ]
+
+    def save_postmortem(self, postmortem: PostmortemRecord) -> PostmortemRecord:
+        with self._engine.begin() as conn:
+            exists = conn.execute(
+                select(postmortems_table.c.postmortem_id).where(
+                    postmortems_table.c.postmortem_id == postmortem.postmortem_id
+                )
+            ).first()
+            if exists is None:
+                conn.execute(
+                    postmortems_table.insert().values(
+                        postmortem_id=postmortem.postmortem_id,
+                        incident_id=postmortem.incident_id,
+                        created_at=postmortem.created_at,
+                        payload_json=postmortem.model_dump_json(),
+                    )
+                )
+            else:
+                conn.execute(
+                    postmortems_table.update()
+                    .where(postmortems_table.c.postmortem_id == postmortem.postmortem_id)
+                    .values(payload_json=postmortem.model_dump_json())
+                )
+        return postmortem
+
+    def get_postmortem_for_incident(self, incident_id: str) -> PostmortemRecord | None:
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(postmortems_table.c.payload_json)
+                .where(postmortems_table.c.incident_id == incident_id)
+                .order_by(postmortems_table.c.created_at.desc())
+                .limit(1)
+            ).first()
+        return PostmortemRecord.model_validate_json(row[0]) if row else None
+
+    def list_postmortems(self, limit: int = 50) -> list[PostmortemRecord]:
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                select(postmortems_table.c.payload_json)
+                .order_by(postmortems_table.c.created_at.desc())
+                .limit(limit)
+            ).fetchall()
+        return [PostmortemRecord.model_validate_json(str(r[0])) for r in rows]

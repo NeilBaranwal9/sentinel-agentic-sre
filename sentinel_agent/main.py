@@ -18,6 +18,7 @@ from sentinel_agent.config import Settings
 from sentinel_agent.dedup import AlertDeduplicator, extract_alert_identity
 from sentinel_agent.llm_provider import LLMProvider
 from sentinel_agent.mcp_client import MCPManagerFactory
+from sentinel_agent.remediation import RemediationEngine
 from sentinel_agent.schemas import (
     AlertmanagerWebhookPayload,
     ApprovalDecisionRequest,
@@ -25,6 +26,9 @@ from sentinel_agent.schemas import (
     IncidentDetailResponse,
     IncidentRecord,
     IncidentSummary,
+    RemediationDecisionRequest,
+    RemediationProposal,
+    RemediationRequest,
 )
 from sentinel_agent.store import EventBroker, IncidentStore
 
@@ -54,6 +58,10 @@ def create_app(
     store = IncidentStore(cfg.effective_database_url)
     broker = EventBroker()
     dedup = AlertDeduplicator(cooldown_seconds=cfg.dedup_cooldown_seconds)
+    remediation_engine = RemediationEngine(
+        repo_root=Path(cfg.repo_root),
+        test_timeout_seconds=cfg.remediation_test_timeout_seconds,
+    )
     agent = SentinelAgent(
         settings=cfg,
         store=store,
@@ -272,6 +280,90 @@ def create_app(
         if store.get_incident(incident_id) is None:
             raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
         return store.list_audit_events(incident_id)
+
+    @app.post("/incidents/{incident_id}/remediate", response_model=RemediationProposal)
+    async def remediate_incident(
+        incident_id: str,
+        payload: RemediationRequest | None = None,
+    ) -> RemediationProposal:
+        record = store.get_incident(incident_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
+        req = payload or RemediationRequest()
+        try:
+            proposal = await asyncio.to_thread(
+                remediation_engine.propose_remediation,
+                record,
+                req.remediation_type,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        store.save_remediation(proposal)
+        store.append_audit_event(
+            incident_id=incident_id,
+            actor="remediation-engine",
+            action="remediation_proposed",
+            detail=json.dumps(
+                {
+                    "proposal_id": proposal.proposal_id,
+                    "remediation_type": proposal.remediation_type,
+                    "validation_passed": proposal.validation_passed,
+                    "proposal_hash": proposal.proposal_hash,
+                }
+            ),
+        )
+        broker.publish(
+            incident_id,
+            "remediation_proposed",
+            proposal.model_dump(mode="json"),
+        )
+        return proposal
+
+    @app.get("/remediations", response_model=list[RemediationProposal])
+    async def list_remediations(
+        incident_id: str | None = None,
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> list[RemediationProposal]:
+        return store.list_remediations(incident_id=incident_id, limit=limit)
+
+    @app.get("/incidents/{incident_id}/remediation", response_model=RemediationProposal)
+    async def get_incident_remediation(incident_id: str) -> RemediationProposal:
+        proposal = store.get_latest_remediation_for_incident(incident_id)
+        if proposal is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No remediation proposal found for incident '{incident_id}'.",
+            )
+        return proposal
+
+    @app.post("/remediations/{proposal_id}/approve", response_model=RemediationProposal)
+    async def approve_remediation(
+        proposal_id: str,
+        decision: RemediationDecisionRequest,
+    ) -> RemediationProposal:
+        try:
+            updated = store.decide_remediation(proposal_id, decision, approved=True)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        broker.publish(updated.incident_id, "remediation_updated", updated.model_dump(mode="json"))
+        return updated
+
+    @app.post("/remediations/{proposal_id}/reject", response_model=RemediationProposal)
+    async def reject_remediation(
+        proposal_id: str,
+        decision: RemediationDecisionRequest,
+    ) -> RemediationProposal:
+        try:
+            updated = store.decide_remediation(proposal_id, decision, approved=False)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        broker.publish(updated.incident_id, "remediation_updated", updated.model_dump(mode="json"))
+        return updated
 
     @app.get("/evals/latest")
     async def get_latest_evals() -> dict[str, Any]:
