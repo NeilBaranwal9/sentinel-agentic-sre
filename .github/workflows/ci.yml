@@ -31,12 +31,12 @@ jobs:
           ruff format --check .
 
       - name: Run strict Mypy type checks
-        run: mypy sentinel_agent mcp_servers services evals
+        run: mypy sentinel_agent remediation_executor mcp_servers services evals
 
       - name: Run Unit, Contract, Security, and Load suites (>=85% coverage)
         run: |
           pytest tests/unit tests/contract tests/security tests/load \
-            --cov=sentinel_agent --cov=mcp_servers \
+            --cov=sentinel_agent --cov=remediation_executor --cov=mcp_servers \
             --cov-fail-under=85 \
             -v
 

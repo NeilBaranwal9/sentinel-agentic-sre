@@ -6,7 +6,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN useradd --create-home --shell /bin/bash appuser
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /bin/bash appuser
 
 RUN pip install --no-cache-dir \
     "fastapi>=0.115.0,<1.0.0" \
@@ -16,10 +19,19 @@ RUN pip install --no-cache-dir \
     "httpx>=0.27.2,<1.0.0" \
     "sqlalchemy[asyncio]>=2.0.35,<3.0.0" \
     "psycopg[binary]>=3.2.3,<4.0.0" \
-    "mcp>=1.3.0,<2.0.0"
+    "mcp>=1.3.0,<2.0.0" \
+    "PyYAML>=6.0,<7.0" \
+    "PyJWT>=2.9.0,<3.0.0" \
+    "cryptography>=43.0.0" \
+    "pytest>=8.3.0,<9.0.0"
 
 COPY sentinel_agent /app/sentinel_agent
-RUN mkdir -p /app/evals/results /tmp && chown -R appuser:appuser /app /tmp
+COPY mcp_servers/__init__.py /app/mcp_servers/__init__.py
+COPY mcp_servers/common /app/mcp_servers/common
+COPY remediation_executor /app/remediation_executor
+RUN mkdir -p /app/evals/results /tmp/sentinel_postmortems /tmp/sentinel_worktrees \
+    && chown -R appuser:appuser /app /tmp \
+    && su - appuser -c "git config --global --add safe.directory '*'"
 
 USER appuser
 

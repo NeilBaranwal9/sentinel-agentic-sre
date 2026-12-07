@@ -157,3 +157,90 @@ async def test_all_mcp_servers_unreachable_falls_back_gracefully(tmp_path: Path)
             assert len(rec["warnings"]) == 3
             assert rec["report"]["root_cause_category"] == "unknown"
             assert rec["report"]["confidence"] <= 0.5
+
+
+async def test_multi_incident_concurrency_different_services(
+    tmp_path: Path, repo_root: Path
+) -> None:
+    def prom_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/alerts":
+            return httpx.Response(200, json={"status": "success", "data": {"alerts": []}})
+        if request.url.path == "/api/v1/query":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {"result": [{"metric": {}, "value": [1, "0.0"]}]},
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(prom_handler)) as prom_client:
+
+        def mcp_factory() -> MCPClientManager:
+            return MCPClientManager(
+                endpoints=[
+                    MCPServerEndpoint(
+                        name="mcp-prometheus",
+                        url="http://testserver/mcp",
+                        app=create_prom_app("http://prometheus:9090", client=prom_client),
+                    ),
+                    MCPServerEndpoint(
+                        name="mcp-repo",
+                        url="http://testserver/mcp",
+                        app=create_repo_app(repo_root),
+                    ),
+                ],
+                timeout_seconds=2.0,
+            )
+
+        settings = Settings(
+            sentinel_db_path=str(tmp_path / "concurrent_incidents.db"),
+            dedup_cooldown_seconds=60,
+        )
+        app = create_app(settings=settings, mcp_factory=mcp_factory)
+        async with app.router.lifespan_context(app):
+            api = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            )
+            async with api:
+                payloads = [
+                    {
+                        "status": "firing",
+                        "alerts": [
+                            {
+                                "status": "firing",
+                                "labels": {
+                                    "alertname": f"ConcurrentAlert{idx}",
+                                    "service": svc,
+                                },
+                            }
+                        ],
+                    }
+                    for idx, svc in enumerate(
+                        [
+                            "api-gateway",
+                            "order-service",
+                            "inventory-service",
+                            "billing-worker",
+                            "checkout-edge",
+                            "catalog-api",
+                        ]
+                    )
+                ]
+                responses = await asyncio.gather(
+                    *[api.post("/webhooks/alertmanager", json=p) for p in payloads]
+                )
+                assert all(r.status_code == 202 for r in responses)
+                incident_ids = [r.json()["incident_id"] for r in responses]
+                assert len(set(incident_ids)) == 6
+
+                for inc_id in incident_ids:
+                    for _ in range(120):
+                        rec = (await api.get(f"/incidents/{inc_id}")).json()["incident"]
+                        if rec["status"] in ("awaiting_approval", "no_action_required", "failed"):
+                            break
+                        await asyncio.sleep(0.05)
+                    rec = (await api.get(f"/incidents/{inc_id}")).json()["incident"]
+                    assert rec["status"] in ("awaiting_approval", "no_action_required")

@@ -15,10 +15,10 @@ lint:
 	$(RUFF) format --check .
 
 typecheck:
-	$(MYPY) sentinel_agent mcp_servers services evals
+	$(MYPY) sentinel_agent remediation_executor mcp_servers services evals
 
 test:
-	$(PYTEST) tests/unit tests/contract tests/security tests/load --cov=sentinel_agent --cov=mcp_servers --cov-fail-under=85 -v
+	$(PYTEST) tests/unit tests/contract tests/security tests/load --cov=sentinel_agent --cov=remediation_executor --cov=mcp_servers --cov-fail-under=85 -v
 
 eval:
 	$(PYTHON) -m evals.harness --mode in-process
