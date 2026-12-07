@@ -189,9 +189,12 @@ async def run_in_process_evals(
     repo_root: Path | None = None,
     llm_provider: str = "mock_replay",
     llm_model: str = "mock-sentinel-v1",
+    scenarios: Sequence[EvalScenario] | None = None,
+    records_out: list[tuple[EvalScenario, IncidentRecord]] | None = None,
 ) -> EvalReport:
-    """Execute all eval scenarios end-to-end against real in-process microservices & MCP servers."""
+    """Execute evaluation scenarios end-to-end against in-process microservices & MCP servers."""
     root = (repo_root or Path(__file__).resolve().parent.parent).resolve()
+    target_scenarios = list(scenarios if scenarios is not None else EVAL_SCENARIOS)
     exporter = InMemorySpanExporter()
     grades: list[ScenarioGrade] = []
 
@@ -246,12 +249,14 @@ async def run_in_process_evals(
                 timeout=15.0,
             )
             async with gw_client:
-                for idx, scenario in enumerate(EVAL_SCENARIOS):
+                for idx, scenario in enumerate(target_scenarios):
                     await gw_client.post("/chaos/reset")
                     exporter.clear()
 
-                    # Configure latency delay safely below client timeout for trace visibility
+                    # Configure fault(s) safely below client timeout for trace visibility
                     await gw_client.post(f"/chaos/fault/{scenario.fault_id}")
+                    for sec_fault in scenario.secondary_fault_ids:
+                        await gw_client.post(f"/chaos/fault/{sec_fault}")
 
                     total_reqs, errs_5xx, p95_sec, rps = await _run_scenario_requests(
                         gw_client, scenario
@@ -452,6 +457,8 @@ async def run_in_process_evals(
                                 assert final_rec is not None, (
                                     f"Eval scenario {scenario.scenario_id} timed out"
                                 )
+                                if records_out is not None:
+                                    records_out.append((scenario, final_rec))
                                 grades.append(grade_scenario(scenario, final_rec))
 
                     await gw_client.post("/chaos/reset")

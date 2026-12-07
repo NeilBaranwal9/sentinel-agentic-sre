@@ -94,7 +94,8 @@ def grade_scenario(scenario: EvalScenario, record: IncidentRecord) -> ScenarioGr
             passed=False,
         )
 
-    root_cause_ok = report.root_cause_category == scenario.expected_root_cause
+    allowed_causes = scenario.expected_root_causes_any or [scenario.expected_root_cause]
+    root_cause_ok = report.root_cause_category in allowed_causes
     fp_ok = report.is_false_positive == scenario.expected_is_false_positive
 
     cited_joined = " ".join(report.cited_files + [report.remediation_diff, report.summary])

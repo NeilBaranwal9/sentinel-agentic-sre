@@ -20,9 +20,11 @@ from sentinel_agent.dedup import AlertDeduplicator, extract_alert_identity
 from sentinel_agent.integrations import NotificationService, build_github_client
 from sentinel_agent.llm_provider import LLMProvider
 from sentinel_agent.mcp_client import MCPManagerFactory
+from sentinel_agent.postmortems import PostmortemGenerator
 from sentinel_agent.remediation import RemediationEngine
 from sentinel_agent.routes_execution import build_execution_router
 from sentinel_agent.routes_integrations import build_integrations_router
+from sentinel_agent.routes_postmortems import build_postmortems_router
 from sentinel_agent.schemas import (
     AlertmanagerWebhookPayload,
     ApprovalDecisionRequest,
@@ -67,6 +69,7 @@ def create_app(
         repo_root=Path(cfg.repo_root),
         test_timeout_seconds=cfg.remediation_test_timeout_seconds,
     )
+    postmortem_generator = PostmortemGenerator(export_dir=Path(cfg.postmortem_export_dir))
     github_client = build_github_client(cfg)
     notifications = NotificationService(settings=cfg, store=store)
     agent = SentinelAgent(
@@ -417,6 +420,28 @@ def create_app(
             executor_client=executor_client,
         )
     )
+    app.include_router(
+        build_postmortems_router(
+            store=store,
+            generator=postmortem_generator,
+        )
+    )
+
+    @app.get("/evals/benchmarks")
+    async def get_benchmark_report() -> dict[str, Any]:
+        bench_path = Path(cfg.benchmark_report_path)
+        if not bench_path.exists():
+            return {"status": "not_run_yet", "scenario_count": 0, "models": []}
+        data = json.loads(bench_path.read_text(encoding="utf-8"))
+        return dict(data) if isinstance(data, dict) else {"status": "invalid_report", "models": []}
+
+    @app.get("/evals/history")
+    async def get_benchmark_history() -> list[dict[str, Any]]:
+        hist_path = Path(cfg.benchmark_report_path).parent / "benchmark_history.json"
+        if not hist_path.exists():
+            return []
+        data = json.loads(hist_path.read_text(encoding="utf-8"))
+        return list(data) if isinstance(data, list) else []
 
     @app.get("/evals/latest")
     async def get_latest_evals() -> dict[str, Any]:

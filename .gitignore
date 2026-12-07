@@ -37,6 +37,9 @@ evals/results/*.md
 !evals/results/.gitkeep
 !evals/results/latest_report.json
 !evals/results/latest_scorecard.md
+!evals/results/benchmark_report.json
+!evals/results/benchmark_scorecard.md
+!evals/results/benchmark_history.json
 
 # Terraform
 infra/terraform/.terraform/

@@ -760,6 +760,7 @@ class MockReplayProvider:
             prioritized_traces = sorted(
                 active_window_traces or all_traces,
                 key=lambda t: (
+                    bool(t.get("has_error")),
                     float(t.get("duration_ms") or 0.0),
                     int(t.get("start_time_us") or 0),
                 ),
