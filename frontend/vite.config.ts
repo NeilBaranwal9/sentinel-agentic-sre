@@ -17,6 +17,11 @@ export default defineConfig({
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api\/sentinel/, ""),
       },
+      "/api/executor": {
+        target: "http://localhost:8104",
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/api\/executor/, ""),
+      },
     },
   },
   test: {

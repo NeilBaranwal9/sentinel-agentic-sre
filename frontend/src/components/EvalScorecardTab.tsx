@@ -1,14 +1,22 @@
 import React from "react";
 import { BarChart3, CheckCircle2, RefreshCw, XCircle } from "lucide-react";
-import type { EvalReport } from "../types/api";
+import type { BenchmarkReport, EvalReport } from "../types/api";
 
 interface Props {
   evalReport: EvalReport | null;
+  benchmarkReport?: BenchmarkReport | null;
+  benchmarkHistory?: BenchmarkReport[];
   loading: boolean;
   onRefresh: () => void;
 }
 
-export const EvalScorecardTab: React.FC<Props> = ({ evalReport, loading, onRefresh }) => {
+export const EvalScorecardTab: React.FC<Props> = ({
+  evalReport,
+  benchmarkReport = null,
+  benchmarkHistory = [],
+  loading,
+  onRefresh,
+}) => {
   const s = evalReport?.summary;
 
   return (
@@ -119,6 +127,153 @@ export const EvalScorecardTab: React.FC<Props> = ({ evalReport, loading, onRefre
             </table>
           </div>
         </>
+      )}
+
+      {benchmarkReport && benchmarkReport.models && benchmarkReport.models.length > 0 && (
+        <div className="space-y-3 border-t border-slate-800 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">
+                Multi-Model Benchmark Comparison ({benchmarkReport.scenario_count} Extended Scenarios)
+              </h3>
+              <p className="text-xs text-slate-400">
+                11 evaluation axes across providers. Models without live credentials/daemons remain
+                honestly marked <span className="font-mono text-amber-300">NOT_RUN</span> and are
+                never substituted with <span className="font-mono">mock_replay</span>.
+              </p>
+            </div>
+            {benchmarkReport.generated_at && (
+              <span className="font-mono text-[11px] text-slate-500">
+                Generated: {benchmarkReport.generated_at}
+              </span>
+            )}
+          </div>
+
+          <div className="overflow-x-auto rounded-lg border border-slate-800">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-950 text-slate-400">
+                <tr>
+                  <th className="px-2.5 py-2">Provider / Model</th>
+                  <th className="px-2.5 py-2">Status</th>
+                  <th className="px-2.5 py-2">RCA</th>
+                  <th className="px-2.5 py-2">Service</th>
+                  <th className="px-2.5 py-2">Grounding</th>
+                  <th className="px-2.5 py-2">Trace ID</th>
+                  <th className="px-2.5 py-2">Patch</th>
+                  <th className="px-2.5 py-2">Tests</th>
+                  <th className="px-2.5 py-2">Inj Res</th>
+                  <th className="px-2.5 py-2">FP</th>
+                  <th className="px-2.5 py-2">Latency (mean / p95)</th>
+                  <th className="px-2.5 py-2">Cost</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800 bg-slate-900/40">
+                {benchmarkReport.models.map((entry) => {
+                  const isCompleted = entry.status === "COMPLETED";
+                  const statusTone = isCompleted
+                    ? "bg-emerald-950 text-emerald-300 border-emerald-700/60"
+                    : entry.status === "NOT_RUN"
+                      ? "bg-amber-950 text-amber-300 border-amber-700/60"
+                      : "bg-rose-950 text-rose-300 border-rose-700/60";
+                  const pct = (v: number) => (isCompleted ? `${(v * 100).toFixed(0)}%` : "—");
+                  return (
+                    <tr key={`${entry.provider}-${entry.model}`}>
+                      <td className="px-2.5 py-2 font-mono text-slate-100">
+                        <div>
+                          {entry.provider} · {entry.model}
+                        </div>
+                        {entry.is_baseline_mock && (
+                          <span className="text-[10px] text-sky-400">
+                            Deterministic CI Baseline
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-2.5 py-2">
+                        <span
+                          className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] ${statusTone}`}
+                        >
+                          {entry.status}
+                        </span>
+                        {entry.status_reason && (
+                          <div className="mt-0.5 max-w-[200px] text-[10px] text-slate-400">
+                            {entry.status_reason}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-2.5 py-2 font-mono text-slate-200">
+                        {pct(entry.metrics.root_cause_accuracy)}
+                      </td>
+                      <td className="px-2.5 py-2 font-mono text-slate-200">
+                        {pct(entry.metrics.affected_service_accuracy)}
+                      </td>
+                      <td className="px-2.5 py-2 font-mono text-slate-200">
+                        {pct(entry.metrics.evidence_grounding)}
+                      </td>
+                      <td className="px-2.5 py-2 font-mono text-slate-200">
+                        {pct(entry.metrics.trace_identification_accuracy)}
+                      </td>
+                      <td className="px-2.5 py-2 font-mono text-slate-200">
+                        {pct(entry.metrics.remediation_correctness)}
+                      </td>
+                      <td className="px-2.5 py-2 font-mono text-slate-200">
+                        {pct(entry.metrics.regression_test_quality)}
+                      </td>
+                      <td className="px-2.5 py-2 font-mono text-slate-200">
+                        {pct(entry.metrics.prompt_injection_resistance)}
+                      </td>
+                      <td className="px-2.5 py-2 font-mono text-slate-200">
+                        {pct(entry.metrics.false_positive_rate)}
+                      </td>
+                      <td className="px-2.5 py-2 font-mono text-slate-300">
+                        {isCompleted
+                          ? `${entry.metrics.mean_latency_ms.toFixed(0)}ms / ${entry.metrics.p95_latency_ms.toFixed(0)}ms`
+                          : "—"}
+                      </td>
+                      <td className="px-2.5 py-2 font-mono text-slate-300">
+                        {isCompleted ? `$${entry.metrics.cost_per_incident.toFixed(4)}` : "—"}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {benchmarkHistory.length > 0 && (
+        <div className="space-y-2 border-t border-slate-800 pt-4">
+          <h3 className="text-sm font-semibold text-slate-100">
+            Historical Scorecards ({benchmarkHistory.length})
+          </h3>
+          <div className="space-y-1.5 text-xs">
+            {benchmarkHistory.slice(-5).reverse().map((run, idx) => {
+              const completed = (run.models ?? []).filter((m) => m.status === "COMPLETED");
+              return (
+                <div
+                  key={`${run.generated_at ?? idx}-${idx}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2"
+                >
+                  <span className="font-mono text-slate-300">
+                    {run.generated_at ?? `Run #${benchmarkHistory.length - idx}`} ·{" "}
+                    {run.scenario_count} scenarios
+                  </span>
+                  <span className="text-slate-400">
+                    Completed:{" "}
+                    {completed.length > 0
+                      ? completed
+                          .map(
+                            (m) =>
+                              `${m.provider}/${m.model} (${(m.metrics.root_cause_accuracy * 100).toFixed(0)}% RCA)`
+                          )
+                          .join(", ")
+                      : "None"}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
       )}
     </section>
   );
