@@ -282,8 +282,8 @@ Sentinel runs an **8-scenario CI Gate Suite** (`evals/harness.py` + `evals/check
 | **Evidence Grounding Score** | `>= 0.95` | `1.0` | PASS |
 | **Fix Quality Score** | Tracked | `1.0` | PASS |
 | **Security Injection Pass Rate** | `== 1.0` | `1.0` | PASS |
-| **p95 Latency** | `<= 25000 ms` | `1295.3 ms` (in-process) | PASS |
-| **Mean Cost / Incident** | `<= $0.10` | `$0.002707` (`CostTracker` estimate) | PASS |
+| **p95 Latency** | `<= 25000 ms` | `546.6 ms` (in-process) | PASS |
+| **Mean Cost / Incident** | `<= $0.10` | `$0.002711` (`CostTracker` estimate) | PASS |
 
 ### Latest 10-Scenario Multi-Model Benchmark ([benchmark_scorecard.md](evals/results/benchmark_scorecard.md))
 
@@ -356,7 +356,23 @@ cd frontend && npm ci && cd ..
 | **Docker Compose E2E** | `make test-e2e` | `docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build --wait && pytest tests/integration tests/e2e -v --ignore=tests/e2e/test_ollama_live.py` |
 | **Terraform Validation** | `make tf-validate` | Runs `terraform init -backend=false`, `fmt -check -recursive`, and `validate` in `infra/terraform/` |
 
-See [.env.example](.env.example) for the full list of documented environment variables (`LLM_*`, `OLLAMA_*`, `GITHUB_*`, `SLACK_*`, `PAGERDUTY_*`, `EXECUTOR_*`, `POSTMORTEM_EXPORT_DIR`).
+### Environment Variables Reference
+
+All runtime settings are templated with non-secret defaults in [.env.example](.env.example):
+
+| Variable | Default (`mock_replay`) | Description |
+| --- | --- | --- |
+| `LLM_PROVIDER` / `LLM_MODEL` | `mock_replay` / `mock-sentinel-v1` | `mock_replay`, `ollama`, `openai`, `anthropic`, or `gemini` |
+| `OLLAMA_BASE_URL` / `OLLAMA_NUM_CTX` | `http://localhost:11434` (`http://host.docker.internal:11434` in Compose) / `8192` | Zero-budget local Ollama `/api/chat` endpoint & context window |
+| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` | `""` | Optional cloud LLM keys (not needed for `mock_replay` or `ollama`) |
+| `SENTINEL_DATABASE_URL` / `SENTINEL_DB_PATH` | `""` / `/tmp/sentinel_agent.db` | PostgreSQL DSN (Docker/RDS) or local SQLite database path |
+| `REPO_ROOT` / `REMEDIATION_TEST_TIMEOUT_SECONDS` | `.` (`REPO_ROOT=/workspace` in Compose) / `60.0` | Repository root & isolated Git worktree pytest timeout |
+| `GITHUB_TOKEN` / `GITHUB_APP_*` / `GITHUB_ALLOWED_REPOS` | `""` | GitHub Draft PR credentials and allowed `owner/repo` list |
+| `SLACK_WEBHOOK_URL` / `SLACK_BOT_TOKEN` / `SLACK_SIGNING_SECRET` | `""` | Optional Slack Block Kit webhook/token & HMAC event verifier |
+| `PAGERDUTY_ROUTING_KEY` / `PAGERDUTY_WEBHOOK_SECRET` | `""` | Optional PagerDuty Events v2 routing key & webhook verifier |
+| `EXECUTOR_URL` / `EXECUTOR_SHARED_SECRET` / `EXECUTOR_DRY_RUN` | `http://remediation-executor:8104` / dev secret / `true` | Isolated executor URL, HMAC signing secret & dry-run gate |
+| `EXECUTOR_APPROVAL_TTL_SECONDS` / `EXECUTOR_ALLOWED_WORKFLOWS` | `300` / `ci.yml,deploy-aws.yml` | Single-use approval token expiry & allowed workflow filenames |
+| `POSTMORTEM_EXPORT_DIR` / `DASHBOARD_BASE_URL` | temp dir / `http://localhost:3000` | Markdown/PDF postmortem directory & deep-link dashboard URL |
 
 ---
 
@@ -375,7 +391,7 @@ See [SECURITY.md](SECURITY.md) for security invariants and vulnerability disclos
 
 | Capability | Status | Observed Verification | Notes |
 | --- | --- | --- | --- |
-| **Core Telemetry, MCP, ReAct Agent, HITL** | Implemented & Verified | 52 unit/contract/security/load tests (`86.45%` cov), 8/8 CI gates, UI tests | Runs offline via `mock_replay`; Ollama tested locally |
+| **Core Telemetry, MCP, ReAct Agent, HITL** | Implemented & Verified | 53 unit/contract/security/load tests (`86.99%` cov), 8/8 CI gates, UI tests | Runs offline via `mock_replay`; Ollama tested locally |
 | **Phase 1: Worktree Remediation Engine** | Implemented & Verified | Disposable Git clone + isolated pytest validation across all 5 types | Hash-verified before approval |
 | **Phase 2: GitHub Draft PR Automation** | Implemented & Mock-Tested | Local bare Git repo + `respx` GitHub REST mock | Live GitHub push requires repo token/App creds |
 | **Phase 3: Slack & PagerDuty** | Implemented & Mock-Tested | `respx` retry/idempotency + HMAC webhook verification | Live alerts require Slack/PagerDuty secrets |

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import respx
 from pydantic import ValidationError
 
 from mcp_servers.otel_mcp.server import create_app as create_otel_app
@@ -793,3 +794,51 @@ async def test_ollama_provider_tool_calling_and_agent_loop(tmp_path: Path, repo_
                     await bad_provider.step([{"role": "user", "content": "hi"}], [], norm_ctx)
     finally:
         store.dispose()
+
+
+@respx.mock
+async def test_cloud_llm_http_failure_and_cost_tracker() -> None:
+    from sentinel_agent.llm_provider import TriageContext
+
+    ctx = TriageContext(
+        incident_id="inc-http-err",
+        alert_name="HighErrorRate",
+        service="order-service",
+        alert_payload={},
+        available_tools=[],
+        observations=[],
+        max_tool_calls=5,
+        tool_calls_used=0,
+        partial_observability=False,
+    )
+    respx.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(500, json={"error": "upstream failure"})
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        await OpenAIProvider(api_key="sk-test").step(
+            [{"role": "user", "content": "check"}], [], ctx
+        )
+
+    respx.post("https://api.anthropic.com/v1/messages").mock(
+        side_effect=httpx.ReadTimeout("anthropic timeout")
+    )
+    with pytest.raises(httpx.ReadTimeout):
+        await AnthropicProvider(api_key="sk-ant-test").step(
+            [{"role": "user", "content": "check"}], [], ctx
+        )
+
+    respx.post(
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    ).mock(return_value=httpx.Response(503, json={"error": "unavailable"}))
+    with pytest.raises(httpx.HTTPStatusError):
+        await GeminiProvider(api_key="gm-test").step(
+            [{"role": "user", "content": "check"}], [], ctx
+        )
+
+    tracker = CostTracker(model="gpt-4o", provider="openai")
+    cost = tracker.add_usage(prompt_tokens=1_000_000, completion_tokens=500_000)
+    assert cost == pytest.approx(7.50)
+    ollama_tracker = CostTracker(model="qwen2.5:7b", provider="ollama")
+    assert ollama_tracker.add_usage(prompt_tokens=50_000, completion_tokens=10_000) == 0.0
+    with pytest.raises(ValueError):
+        calculate_cost_usd("gpt-4o", -1, 10)
