@@ -13,7 +13,7 @@ from starlette.applications import Starlette
 from mcp_servers.common.guards import resolve_safe_repo_path, sanitize_untrusted_text
 from mcp_servers.common.server_utils import build_mcp_asgi_app, create_stateless_mcp
 
-_ALLOWED_SEARCH_EXTS = {".py", ".md", ".yml", ".yaml", ".json", ".ts", ".tsx"}
+_ALLOWED_SEARCH_EXTS = {".py", ".md", ".yml", ".yaml", ".json", ".ts", ".tsx", ".js", ".jsx"}
 _SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache"}
 
 

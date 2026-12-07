@@ -5,6 +5,7 @@ export type RootCauseCategory =
   | "memory_leak_pressure"
   | "n_plus_one_query"
   | "false_positive_traffic_burst"
+  | "code_regression"
   | "unknown";
 
 export type SeverityLevel = "critical" | "high" | "warning" | "info";
@@ -25,7 +26,7 @@ export type RecommendedAction =
   | "no_action_needed";
 
 export interface EvidenceCitation {
-  kind: "metric" | "trace" | "code" | "runbook" | "commit" | "alert";
+  kind: "metric" | "trace" | "code" | "runbook" | "commit" | "alert" | "test";
   source: string;
   reference: string;
   summary: string;
@@ -204,6 +205,7 @@ export interface StreamEventEnvelope {
 
 export type RemediationType =
   | "python_source"
+  | "typescript_source"
   | "docker_config"
   | "kubernetes_manifest"
   | "env_config"

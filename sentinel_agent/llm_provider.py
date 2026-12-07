@@ -13,6 +13,11 @@ import httpx
 from sentinel_agent.config import Settings
 from sentinel_agent.cost import estimate_tokens
 from sentinel_agent.mcp_client import MCPToolSpec
+from sentinel_agent.remediation.ts_analysis import (
+    extract_expected_received_tokens,
+    extract_test_block_tokens,
+    find_best_scoped_line_replacement,
+)
 from sentinel_agent.schemas import RootCauseCategory, SeverityLevel
 
 logger = logging.getLogger("sentinel.llm")
@@ -63,6 +68,8 @@ class TriageContext:
     max_tool_calls: int
     tool_calls_used: int
     partial_observability: bool
+    source_type: str = "alertmanager"
+    test_failure: dict[str, Any] | None = None
 
 
 class LLMProvider(Protocol):
@@ -240,6 +247,19 @@ _REMEDIATION_TEMPLATES: dict[RootCauseCategory, dict[str, Any]] = {
             "# Optional Alertmanager inhibition rule for verified synthetic load tests.\n"
         ),
     },
+    "code_regression": {
+        "title": "Deterministic Code Regression Detected by Test Runner",
+        "explanation": (
+            "Test-runner output and mcp-repo source/commit inspection identified a code "
+            "regression where implementation output diverges from verified test assertions."
+        ),
+        "summary": (
+            "Patch the regressed TypeScript/JavaScript source expression and validate the full "
+            "npm test, lint, and build suite in an isolated worktree."
+        ),
+        "recommended_action": "apply_patch",
+        "diff": "# Generated dynamically from observed source file and test assertion mismatch.\n",
+    },
     "unknown": {
         "title": "Inconclusive Incident Investigation (Partial Observability)",
         "explanation": (
@@ -278,6 +298,8 @@ class MockReplayProvider:
         commits: list[dict[str, Any]] = []
         runbooks_found: list[str] = []
         files_read: list[str] = []
+        file_contents: dict[str, str] = {}
+        code_matches: list[dict[str, Any]] = []
         searched_services: set[tuple[str, bool]] = set()
 
         for obs in context.observations:
@@ -318,8 +340,16 @@ class MockReplayProvider:
                         runbooks_found.append(rb)
             elif obs.tool_name == "read_source_file":
                 rel = data.get("relative_path")
-                if isinstance(rel, str) and rel and rel not in files_read:
-                    files_read.append(rel)
+                if isinstance(rel, str) and rel:
+                    if rel not in files_read:
+                        files_read.append(rel)
+                    content = data.get("content")
+                    if isinstance(content, str):
+                        file_contents[rel] = content
+            elif obs.tool_name == "search_code":
+                for match in data.get("matches", []):
+                    if isinstance(match, dict):
+                        code_matches.append(match)
 
         return {
             "firing_alerts": firing_alerts,
@@ -330,6 +360,8 @@ class MockReplayProvider:
             "commits": commits,
             "runbooks_found": runbooks_found,
             "files_read": files_read,
+            "file_contents": file_contents,
+            "code_matches": code_matches,
             "searched_services": searched_services,
         }
 
@@ -623,6 +655,259 @@ class MockReplayProvider:
             "recommended_action": template["recommended_action"],
         }
 
+    @staticmethod
+    def _extract_test_failure_clues(
+        tf: dict[str, Any],
+    ) -> tuple[str, list[str], list[tuple[str, str]]]:
+        """Extract failing test path, block/symbol keywords, and (actual, expected) pairs."""
+        raw = "\n".join(str(tf.get(k) or "") for k in ("error_message", "raw_output"))
+        test_file = str(tf.get("test_file") or "").strip().replace("\\", "/")
+        if not test_file:
+            m = re.search(r"([A-Za-z0-9_./-]+\.(?:test|spec)\.[jt]sx?)", raw)
+            if m:
+                test_file = m.group(1)
+
+        keywords = extract_test_block_tokens("", str(tf.get("test_name") or ""), raw)
+        pairs = extract_expected_received_tokens(raw)
+        for act_tok, _ in pairs:
+            keywords.append(act_tok.split(".")[-1])
+        return test_file, list(dict.fromkeys(keywords)), pairs
+
+    async def _step_test_failure(
+        self,
+        context: TriageContext,
+        available: set[str],
+        parsed: dict[str, Any],
+        prompt_tokens: int,
+    ) -> LLMTurnResult:
+        """Investigate non-Prometheus test failures via mcp-repo commits, search, and files."""
+        remaining = max(0, context.max_tool_calls - context.tool_calls_used)
+        tf = context.test_failure or {}
+        if remaining == 0:
+            report = self._build_test_failure_report(context, parsed)
+            return LLMTurnResult(
+                final_report=report,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=estimate_tokens(json.dumps(report)),
+                reasoning_note="Reached tool budget; synthesizing grounded test regression report.",
+            )
+
+        test_file, keywords, pairs = self._extract_test_failure_clues(tf)
+        planned: list[LLMToolCall] = []
+
+        # Step 1: Inspect git commits + failing test file
+        if "get_recent_commits" in available and not self._already_called(
+            context, "get_recent_commits", {"limit": 5}
+        ):
+            planned.append(
+                LLMToolCall(
+                    name="get_recent_commits",
+                    arguments={"limit": 5},
+                    call_id="mock_tf_commits",
+                )
+            )
+        if test_file and "read_source_file" in available:
+            tf_args = {"relative_path": test_file, "start_line": 1, "end_line": 120}
+            if not self._already_called(context, "read_source_file", tf_args):
+                planned.append(
+                    LLMToolCall(
+                        name="read_source_file",
+                        arguments=tf_args,
+                        call_id="mock_tf_testfile",
+                    )
+                )
+        if planned:
+            batch = planned[:remaining]
+            return LLMTurnResult(
+                tool_calls=batch,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=estimate_tokens(str(batch)),
+                reasoning_note="Inspecting recent git commits and failing test file via mcp-repo.",
+            )
+
+        # Step 2: Search src directory using identifiers from the test file or error diff
+        block_types: list[str] = []
+        if test_file and test_file in parsed["file_contents"]:
+            test_text = parsed["file_contents"][test_file]
+            test_name = str(tf.get("test_name") or "").split(">")[-1].strip()
+            if test_name and test_name in test_text:
+                pos = test_text.find(test_name)
+                next_case = test_text.find("\n  it(", pos + len(test_name))
+                end_pos = next_case if next_case > pos else pos + 450
+                snippet = test_text[pos:end_pos]
+                for m in re.findall(r"type:\s*['\"]([a-zA-Z0-9_-]+)['\"]", snippet):
+                    if m not in block_types and m != "debug_print":
+                        block_types.append(m)
+        extra_keywords = list(dict.fromkeys([*block_types, *keywords]))
+
+        mapped_src = ""
+        if test_file:
+            mapped_src = re.sub(r"^tests/", "src/", test_file)
+            mapped_src = re.sub(r"\.(test|spec)(\.[jt]sx?)$", r"\2", mapped_src)
+
+        if "search_code" in available:
+            search_pattern = (extra_keywords[0] if extra_keywords else "") or (
+                pairs[0][0] if pairs else "export"
+            )
+            sc_args = {"pattern": search_pattern, "directory": "src"}
+            if not self._already_called(context, "search_code", sc_args):
+                planned.append(
+                    LLMToolCall(
+                        name="search_code",
+                        arguments=sc_args,
+                        call_id="mock_tf_search",
+                    )
+                )
+
+        candidate_files: list[str] = []
+        for match in parsed["code_matches"]:
+            fpath = str(match.get("file") or "")
+            if fpath and fpath not in candidate_files:
+                candidate_files.append(fpath)
+        source_hint = str(tf.get("source_hint") or "").strip().replace("\\", "/")
+        for hint in (source_hint, mapped_src):
+            if hint and hint not in candidate_files:
+                candidate_files.append(hint)
+
+        if "read_source_file" in available:
+            for idx, src_path in enumerate(candidate_files[:2], start=1):
+                src_args = {"relative_path": src_path, "start_line": 1, "end_line": 120}
+                if not self._already_called(context, "read_source_file", src_args):
+                    planned.append(
+                        LLMToolCall(
+                            name="read_source_file",
+                            arguments=src_args,
+                            call_id=f"mock_tf_src_{idx}",
+                        )
+                    )
+
+        if planned:
+            batch = planned[:remaining]
+            return LLMTurnResult(
+                tool_calls=batch,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=estimate_tokens(str(batch)),
+                reasoning_note=(
+                    "Inspecting implicated TypeScript/JS source implementation via mcp-repo."
+                ),
+            )
+
+        report = self._build_test_failure_report(context, parsed)
+        return LLMTurnResult(
+            final_report=report,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=estimate_tokens(json.dumps(report)),
+            reasoning_note="Completed grounded code and commit inspection for test failure.",
+        )
+
+    def _build_test_failure_report(
+        self, context: TriageContext, parsed: dict[str, Any]
+    ) -> dict[str, Any]:
+        tf = context.test_failure or {}
+        test_file, _, pairs = self._extract_test_failure_clues(tf)
+        cited_files = [f for f in parsed["files_read"] if f]
+        src_files = [f for f in cited_files if f != test_file and not f.startswith("tests/")]
+        primary_src = src_files[0] if src_files else (cited_files[0] if cited_files else "")
+        commits = parsed["commits"]
+        latest_commit = commits[0] if commits else {}
+        commit_sha = str(tf.get("commit_sha") or latest_commit.get("sha") or "")
+        commit_subj = str(latest_commit.get("subject") or "")
+
+        diff_lines: list[str] = []
+        matched_pair: tuple[str, str] | None = pairs[0] if pairs else None
+        if primary_src and primary_src in parsed["file_contents"] and pairs:
+            raw_content = parsed["file_contents"][primary_src]
+            clean_src = "\n".join(re.sub(r"^\d+:\s?", "", ln) for ln in raw_content.splitlines())
+            raw_test = parsed["file_contents"].get(test_file, "")
+            clean_test = "\n".join(re.sub(r"^\d+:\s?", "", ln) for ln in raw_test.splitlines())
+            raw_err = "\n".join(str(tf.get(k) or "") for k in ("error_message", "raw_output"))
+            scope_tokens = extract_test_block_tokens(
+                clean_test, str(tf.get("test_name") or ""), raw_err
+            )
+            hit = find_best_scoped_line_replacement(clean_src, pairs, scope_tokens)
+            if hit is not None:
+                _, old_ln, new_ln, act_tok, exp_tok = hit
+                matched_pair = (act_tok, exp_tok)
+                diff_lines = [
+                    f"--- a/{primary_src}",
+                    f"+++ b/{primary_src}",
+                    f"-{old_ln.rstrip()}",
+                    f"+{new_ln.rstrip()}",
+                ]
+        fallback_target = primary_src or test_file
+        failed_case = tf.get("test_name") or "test suite"
+        remediation_diff = "\n".join(diff_lines) or (
+            f"# Inspect {fallback_target} against failing assertion in {failed_case}."
+        )
+
+        ref_target = f"{test_file or tf.get('command', 'npm test')} :: {failed_case}"
+        err_preview = str(tf.get("error_message") or tf.get("raw_output") or "Test failure")[:280]
+        evidence: list[dict[str, str]] = [
+            {
+                "kind": "test",
+                "source": str(tf.get("runner") or "test_runner"),
+                "reference": ref_target,
+                "summary": err_preview,
+            }
+        ]
+        if commit_sha:
+            evidence.append(
+                {
+                    "kind": "commit",
+                    "source": "mcp-repo",
+                    "reference": commit_sha[:12],
+                    "summary": commit_subj or "Latest branch commit inspected via mcp-repo.",
+                }
+            )
+        for fpath in cited_files[:4]:
+            evidence.append(
+                {
+                    "kind": "code",
+                    "source": "mcp-repo",
+                    "reference": fpath,
+                    "summary": f"Inspected '{fpath}' via mcp-repo.",
+                }
+            )
+
+        mismatch_desc = (
+            f"Expected `{matched_pair[1]}` instead of `{matched_pair[0]}`"
+            if matched_pair
+            else "Test expectation mismatch"
+        )
+        return {
+            "incident_id": context.incident_id,
+            "root_cause_category": "code_regression",
+            "severity": "high",
+            "is_false_positive": False,
+            "affected_service": context.service,
+            "title": (
+                f"Code regression in {primary_src or context.service} "
+                f"failing {tf.get('test_name') or test_file or 'tests'}"
+            ),
+            "summary": (
+                f"{mismatch_desc} detected by `{tf.get('command', 'npm test')}` "
+                f"in {test_file or context.service}; verified in {primary_src or 'source tree'}."
+            ),
+            "root_cause_explanation": (
+                f"Test runner `{tf.get('runner', 'vitest')}` failed `{tf.get('test_name', '')}` "
+                f"in `{test_file}`. Inspection of git commit `{commit_sha[:12]}` "
+                f"({commit_subj}) and source file `{primary_src}` confirms {mismatch_desc.lower()}."
+            ),
+            "confidence": 0.96 if primary_src and matched_pair else 0.78,
+            "cited_trace_ids": [],
+            "cited_files": cited_files,
+            "runbook_used": "",
+            "evidence": evidence,
+            "remediation_summary": (
+                f"Restore `{matched_pair[1]}` in `{primary_src}` (replacing `{matched_pair[0]}`) "
+                "and verify npm test, lint, and build pass."
+                if matched_pair and primary_src
+                else f"Fix regression in `{primary_src or test_file}` and re-run test suite."
+            ),
+            "remediation_diff": remediation_diff,
+            "recommended_action": "apply_patch",
+        }
+
     async def step(
         self,
         messages: list[dict[str, Any]],
@@ -634,6 +919,9 @@ class MockReplayProvider:
         remaining = max(0, context.max_tool_calls - context.tool_calls_used)
         available = {t.name for t in tools}
         parsed = self._parse_observations(context)
+
+        if context.source_type == "test_runner":
+            return await self._step_test_failure(context, available, parsed, prompt_tokens)
 
         if remaining == 0:
             report = self._build_final_report(context, parsed)
@@ -1222,11 +1510,12 @@ _VALID_CATEGORIES: set[str] = {
     "memory_leak_pressure",
     "n_plus_one_query",
     "false_positive_traffic_burst",
+    "code_regression",
     "unknown",
 }
 _VALID_SEVERITIES: set[str] = {"critical", "high", "warning", "info"}
 _VALID_ACTIONS: set[str] = {"apply_patch", "rollback_config", "scale_or_tune", "no_action_needed"}
-_VALID_EVIDENCE_KINDS: set[str] = {"metric", "trace", "code", "runbook", "commit", "alert"}
+_VALID_EVIDENCE_KINDS: set[str] = {"metric", "trace", "code", "runbook", "commit", "alert", "test"}
 
 
 def _normalize_report_payload(raw: dict[str, Any], context: TriageContext) -> dict[str, Any]:
@@ -1248,6 +1537,8 @@ def _normalize_report_payload(raw: dict[str, Any], context: TriageContext) -> di
             raw_cat = "n_plus_one_query"
         elif "false" in raw_cat or "traffic" in raw_cat or "load" in raw_cat or "burst" in raw_cat:
             raw_cat = "false_positive_traffic_burst"
+        elif "regress" in raw_cat or "test" in raw_cat or "code" in raw_cat or "bug" in raw_cat:
+            raw_cat = "code_regression"
         else:
             raw_cat = "unknown"
     data["root_cause_category"] = raw_cat

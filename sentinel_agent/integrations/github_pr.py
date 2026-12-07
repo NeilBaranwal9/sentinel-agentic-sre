@@ -94,8 +94,10 @@ class GitHubPRClient:
             raise ValueError(f"Invalid GitHub repository slug: {repo!r}")
         if self._allowed_repos and repo not in self._allowed_repos:
             raise PermissionError(f"Repository '{repo}' is not in GITHUB_ALLOWED_REPOS allowlist.")
-        if _is_protected_branch(fix_branch):
-            raise PermissionError(f"Refusing direct push to protected branch '{fix_branch}'.")
+        if _is_protected_branch(fix_branch) or ".." in fix_branch:
+            raise PermissionError(
+                f"Refusing direct push to protected/unsafe branch '{fix_branch}'."
+            )
         if not fix_branch.startswith("sentinel/"):
             raise PermissionError(
                 f"Incident branch '{fix_branch}' must remain under 'sentinel/' namespace."
@@ -182,11 +184,16 @@ class GitHubPRClient:
         proposal: RemediationProposal,
         repo: str,
         base_branch: str | None = None,
+        head_branch: str | None = None,
         actor: str = "sre-operator",
     ) -> GitHubPRRecord:
         """Create an isolated fix branch, commit validated changes, and open a DRAFT PR."""
         target_base = (base_branch or self._default_base_branch).strip()
-        fix_branch = f"sentinel/fix-{incident.incident_id}-{proposal.proposal_id[-6:]}"
+        fix_branch = (
+            head_branch.strip()
+            if head_branch and head_branch.strip()
+            else f"sentinel/fix-{incident.incident_id}-{proposal.proposal_id[-6:]}"
+        )
         self._validate_policy(repo, target_base, fix_branch, proposal)
 
         if not self.is_configured:

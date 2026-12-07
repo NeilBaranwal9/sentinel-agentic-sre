@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import uuid
@@ -35,6 +36,7 @@ from sentinel_agent.schemas import (
     RemediationDecisionRequest,
     RemediationProposal,
     RemediationRequest,
+    RunnerFailureWebhookPayload,
 )
 from sentinel_agent.store import EventBroker, IncidentStore
 
@@ -214,6 +216,83 @@ def create_app(
                 "fingerprint": fp,
                 "alert_name": alertname,
                 "service": service,
+            },
+        )
+
+    @app.post("/webhooks/test-failure")
+    async def ingest_test_failure(payload: RunnerFailureWebhookPayload) -> Any:
+        """Ingest a CI or test-runner failure distinctly from Prometheus alerts."""
+        from fastapi.responses import JSONResponse
+
+        tf = payload.failure
+        fp = (payload.fingerprint or "").strip()
+        if not fp:
+            raw_key = (
+                f"test|{payload.service}|{tf.runner}|{tf.test_file}|{tf.test_name}|{tf.commit_sha}"
+            )
+            fp = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
+
+        alert_name = f"TestFailure:{tf.runner}:{tf.test_file or tf.command}"
+        candidate_id = f"inc-{uuid.uuid4().hex[:10]}"
+        coalesced, active_id = dedup.register_or_coalesce(fp, candidate_id)
+        if coalesced:
+            updated = store.increment_occurrence(active_id)
+            occ = updated.occurrence_count if updated else 1
+            store.append_audit_event(
+                incident_id=active_id,
+                actor="sentinel-dedup",
+                action="dedup_coalesced",
+                detail=f"Coalesced test failure '{alert_name}' (occurrence #{occ}).",
+            )
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": "deduplicated",
+                    "source_type": "test_runner",
+                    "incident_id": active_id,
+                    "fingerprint": fp,
+                    "occurrence_count": occ,
+                },
+            )
+
+        record = IncidentRecord(
+            incident_id=active_id,
+            fingerprint=fp,
+            alert_name=alert_name,
+            service=payload.service,
+            status="pending",
+            occurrence_count=1,
+            alerts=[],
+            source_type="test_runner",
+            test_failure=tf,
+        )
+        store.create_incident(record)
+        store.append_audit_event(
+            incident_id=active_id,
+            actor="test-runner",
+            action="test_failure_ingested",
+            detail=json.dumps(
+                {
+                    "source_type": "test_runner",
+                    "runner": tf.runner,
+                    "command": tf.command,
+                    "test_file": tf.test_file,
+                    "test_name": tf.test_name,
+                    "branch": tf.branch,
+                    "commit_sha": tf.commit_sha,
+                }
+            ),
+        )
+        _schedule_investigation(active_id)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "status": "accepted",
+                "source_type": "test_runner",
+                "incident_id": active_id,
+                "fingerprint": fp,
+                "alert_name": alert_name,
+                "service": payload.service,
             },
         )
 

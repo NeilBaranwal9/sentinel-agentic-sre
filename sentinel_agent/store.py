@@ -326,6 +326,7 @@ class IncidentStore:
                     grounding_score=(rec.report.grounding_score if rec.report else None),
                     total_cost_usd=rec.total_cost_usd,
                     duration_ms=rec.duration_ms,
+                    source_type=rec.source_type,
                     created_at=rec.created_at,
                     updated_at=rec.updated_at,
                 )

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 RootCauseCategory = Literal[
     "db_pool_exhaustion",
@@ -12,6 +13,7 @@ RootCauseCategory = Literal[
     "memory_leak_pressure",
     "n_plus_one_query",
     "false_positive_traffic_burst",
+    "code_regression",
     "unknown",
 ]
 
@@ -65,10 +67,50 @@ class AlertmanagerWebhookPayload(BaseModel):
     groupKey: str | None = None
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _normalize_runner_text(value: Any) -> str:
+    text = str(value or "")
+    text = text.replace("\x00", "").replace("\ufeff", "").replace("\ufffd", "")
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+class RunnerFailureContext(BaseModel):
+    """Structured CI or test-runner failure input (distinct from Prometheus alerts)."""
+
+    repo: str = Field(default="", max_length=256)
+    branch: str = Field(default="", max_length=256)
+    commit_sha: str = Field(default="", max_length=64)
+    runner: str = Field(default="vitest", min_length=1, max_length=64)
+    command: str = Field(default="npm test", min_length=1, max_length=128)
+    test_file: str = Field(default="", max_length=256)
+    test_name: str = Field(default="", max_length=256)
+    error_message: str = Field(default="", max_length=4000)
+    raw_output: str = Field(default="", max_length=16000)
+    exit_code: int = Field(default=1)
+    source_hint: str = Field(default="", max_length=256)
+
+    @field_validator("error_message", "raw_output", mode="before")
+    @classmethod
+    def _clean_ansi_and_nul(cls, v: Any) -> str:
+        return _normalize_runner_text(v)
+
+
+class RunnerFailureWebhookPayload(BaseModel):
+    """Test-runner failure ingestion contract (explicitly non-Prometheus)."""
+
+    service: str = Field(min_length=1, max_length=128)
+    title: str = Field(default="", max_length=256)
+    severity: SeverityLevel = "high"
+    failure: RunnerFailureContext
+    fingerprint: str | None = Field(default=None, max_length=128)
+
+
 class EvidenceCitation(BaseModel):
     """Grounded piece of evidence cited by the triage report."""
 
-    kind: Literal["metric", "trace", "code", "runbook", "commit", "alert"]
+    kind: Literal["metric", "trace", "code", "runbook", "commit", "alert", "test"]
     source: str
     reference: str
     summary: str
@@ -143,6 +185,8 @@ class IncidentRecord(BaseModel):
     decision_comment: str | None = None
     partial_observability: bool = False
     warnings: list[str] = Field(default_factory=list)
+    source_type: Literal["alertmanager", "test_runner"] = "alertmanager"
+    test_failure: RunnerFailureContext | None = None
 
 
 class IncidentSummary(BaseModel):
@@ -160,6 +204,7 @@ class IncidentSummary(BaseModel):
     grounding_score: float | None = None
     total_cost_usd: float = 0.0
     duration_ms: float = 0.0
+    source_type: Literal["alertmanager", "test_runner"] = "alertmanager"
     created_at: datetime
     updated_at: datetime
 
@@ -183,6 +228,7 @@ class IncidentDetailResponse(BaseModel):
 
 RemediationType = Literal[
     "python_source",
+    "typescript_source",
     "docker_config",
     "kubernetes_manifest",
     "env_config",
@@ -220,6 +266,7 @@ class RemediationProposal(BaseModel):
     test_files: list[RemediationFileChange] = Field(default_factory=list)
     validation_passed: bool = False
     validation_output: str = ""
+    validated_commands: list[str] = Field(default_factory=list)
     risk_assessment: str = ""
     rollback_strategy: str = ""
     proposal_hash: str
@@ -271,6 +318,7 @@ class CreateDraftPRRequest(BaseModel):
 
     repo: str | None = None
     base_branch: str | None = None
+    head_branch: str | None = None
     actor: str = Field(default="sre-operator", min_length=1, max_length=128)
 
 

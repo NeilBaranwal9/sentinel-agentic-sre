@@ -19,6 +19,12 @@ from mcp_servers.common.guards import resolve_safe_repo_path
 _PROTECTED_BRANCHES = {"main", "master", "prod", "production"}
 _FORBIDDEN_FILENAMES = {".env", ".env.local", ".env.prod", "terraform.tfvars"}
 _FORBIDDEN_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".tfstate")
+ALLOWED_TYPESCRIPT_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx")
+ALLOWED_TYPESCRIPT_COMMANDS: dict[str, tuple[str, ...]] = {
+    "npm test": ("npm", "test"),
+    "npm run lint": ("npm", "run", "lint"),
+    "npm run build": ("npm", "run", "build"),
+}
 _IGNORE_COPY_DIRS = {
     ".git",
     ".venv",
@@ -54,12 +60,44 @@ def validate_safe_patch_path(repo_root: Path, relative_path: str) -> Path:
     return resolve_safe_repo_path(repo_root, relative_path)
 
 
+def validate_typescript_patch_path(repo_root: Path, relative_path: str) -> Path:
+    """Restrict TypeScript/JS patches strictly to safe .ts/.tsx/.js/.jsx source or test files."""
+    resolved = validate_safe_patch_path(repo_root, relative_path)
+    if Path(relative_path).suffix.lower() not in ALLOWED_TYPESCRIPT_EXTENSIONS:
+        raise ValueError(
+            "TypeScript remediation only permits patching "
+            f"{', '.join(ALLOWED_TYPESCRIPT_EXTENSIONS)} files: {relative_path!r}"
+        )
+    return resolved
+
+
+def validate_typescript_commands(commands: list[str] | None) -> list[tuple[str, tuple[str, ...]]]:
+    """Validate requested validation commands strictly against ALLOWED_TYPESCRIPT_COMMANDS."""
+    requested = commands if commands is not None else ["npm test", "npm run lint", "npm run build"]
+    if not requested:
+        raise ValueError("At least one allowlisted TypeScript validation command is required.")
+    resolved: list[tuple[str, tuple[str, ...]]] = []
+    for raw in requested:
+        cleaned = raw.strip()
+        spec = ALLOWED_TYPESCRIPT_COMMANDS.get(cleaned)
+        if spec is None:
+            raise ValueError(
+                f"Command '{raw}' rejected by TypeScript remediation allowlist. "
+                f"Allowed commands: {sorted(ALLOWED_TYPESCRIPT_COMMANDS)}"
+            )
+        resolved.append((cleaned, spec))
+    return resolved
+
+
 class IsolatedWorktree:
     """Temporary Git worktree (or isolated clone/copy) guaranteeing zero main-branch mutation."""
 
     def __init__(self, repo_root: Path, branch_name: str) -> None:
-        if branch_name in _PROTECTED_BRANCHES or not re.fullmatch(
-            r"sentinel/[a-zA-Z0-9._-]+", branch_name
+        if (
+            branch_name in _PROTECTED_BRANCHES
+            or ".." in branch_name
+            or any(seg in {"", ".", ".."} for seg in branch_name.split("/"))
+            or not re.fullmatch(r"sentinel/[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)*", branch_name)
         ):
             raise ValueError(
                 f"Invalid remediation branch name '{branch_name}': "
@@ -254,7 +292,138 @@ class IsolatedWorktree:
                             errors.append(
                                 f"Kubernetes manifest {rel} doc #{idx + 1} missing required keys."
                             )
+            elif rel.endswith(ALLOWED_TYPESCRIPT_EXTENSIONS) and (
+                "\x00" in text or not text.strip()
+            ):
+                errors.append(f"Invalid or empty TypeScript/JS file: {rel}")
         return errors
+
+    def _attach_node_modules(self) -> Path | None:
+        repo_nm = self._repo_root / "node_modules"
+        wt_nm = self._worktree_dir / "node_modules"
+        if not repo_nm.exists() or wt_nm.exists():
+            return None
+        if os.name == "nt":
+            proc = subprocess.run(
+                ["cmd.exe", "/c", "mklink", "/J", str(wt_nm), str(repo_nm)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0 and wt_nm.exists():
+                return wt_nm
+            return None
+        os.symlink(repo_nm, wt_nm, target_is_directory=True)
+        return wt_nm
+
+    @staticmethod
+    def _detach_node_modules(link_path: Path | None) -> None:
+        if link_path is None or not link_path.exists():
+            return
+        if os.name == "nt":
+            subprocess.run(
+                ["cmd.exe", "/c", "rmdir", str(link_path)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        else:
+            link_path.unlink(missing_ok=True)
+
+    def run_typescript_checks(
+        self,
+        commands: list[str] | None = None,
+        checked_files: list[str] | None = None,
+        timeout_seconds: float = 120.0,
+    ) -> WorktreeValidationResult:
+        """Execute strictly allowlisted npm checks inside the isolated worktree."""
+        command_specs = validate_typescript_commands(commands)
+        to_check = list(dict.fromkeys(checked_files or []))
+        syntax_errors = self.validate_syntax(to_check)
+        if syntax_errors:
+            return WorktreeValidationResult(
+                passed=False,
+                summary="TypeScript syntax/file check failed inside isolated worktree.",
+                syntax_errors=syntax_errors,
+                test_returncode=None,
+                test_output="\n".join(syntax_errors),
+            )
+
+        if not (self._worktree_dir / "package.json").exists():
+            return WorktreeValidationResult(
+                passed=False,
+                summary="package.json not found in isolated worktree.",
+                test_returncode=2,
+                test_output="Missing package.json for TypeScript validation.",
+            )
+
+        npm_exe = shutil.which("npm")
+        if not npm_exe:
+            return WorktreeValidationResult(
+                passed=False,
+                summary="npm executable not found on PATH.",
+                test_returncode=127,
+                test_output="npm executable unavailable for TypeScript checks.",
+            )
+
+        env = os.environ.copy()
+        env["CI"] = "1"
+        env["NO_COLOR"] = "1"
+        env["FORCE_COLOR"] = "0"
+
+        outputs: list[str] = []
+        linked_nm = self._attach_node_modules()
+        try:
+            for cmd_label, argv in command_specs:
+                exec_argv = [npm_exe, *argv[1:]]
+                try:
+                    proc = subprocess.run(
+                        exec_argv,
+                        cwd=str(self._worktree_dir),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_seconds,
+                        shell=False,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    return WorktreeValidationResult(
+                        passed=False,
+                        summary=(
+                            f"Worktree command '{cmd_label}' timed out after {timeout_seconds}s."
+                        ),
+                        test_returncode=124,
+                        test_output="\n".join(outputs + [f"{cmd_label} timed out."])[-4000:],
+                    )
+
+                combined = "\n".join(
+                    p for p in (proc.stdout.strip(), proc.stderr.strip()) if p
+                ).strip()
+                outputs.append(f"$ {cmd_label} (exit={proc.returncode})\n{combined}")
+                if proc.returncode != 0:
+                    return WorktreeValidationResult(
+                        passed=False,
+                        summary=(
+                            f"Worktree command '{cmd_label}' failed with exit {proc.returncode}."
+                        ),
+                        test_returncode=proc.returncode,
+                        test_output="\n\n".join(outputs)[-4000:],
+                    )
+        finally:
+            self._detach_node_modules(linked_nm)
+
+        return WorktreeValidationResult(
+            passed=True,
+            summary=(
+                "All allowlisted TypeScript checks passed: "
+                + ", ".join(label for label, _ in command_specs)
+            ),
+            test_returncode=0,
+            test_output="\n\n".join(outputs)[-4000:],
+        )
 
     def run_tests(
         self,

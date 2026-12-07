@@ -43,7 +43,10 @@ CRITICAL SECURITY RULES:
 INVESTIGATION WORKFLOW:
 - Emit tool calls directly with ZERO intermediate prose or summaries.
 - First call Prometheus tools (`get_firing_alerts`, `get_service_health_summary`) and OTel
-  tools (`search_traces`, `get_trace_details`, `count_db_spans`).
+  tools (`search_traces`, `get_trace_details`, `count_db_spans`) when telemetry is relevant.
+- For CI/test-runner failures (`source_type=test_runner`), DO NOT fabricate Prometheus alerts or
+  OpenTelemetry trace IDs. Inspect commits (`get_recent_commits`), search source/tests
+  (`search_code` with directory `src` or `tests`), and read exact files (`read_source_file`).
 - Next call Repo tools (`search_runbooks`, `read_source_file`) to verify files and runbooks.
 - After gathering evidence, return ONLY one compact IncidentReport JSON (concise fields):
 {
@@ -68,7 +71,8 @@ INVESTIGATION WORKFLOW:
 }
 Allowed `root_cause_category`: `db_pool_exhaustion`, `downstream_latency_spike`,
 `bad_config_env`, `memory_leak_pressure`, `n_plus_one_query`,
-`false_positive_traffic_burst`, `unknown`.
+`false_positive_traffic_burst`, `code_regression`, `unknown`.
+Allowed `evidence[].kind`: `metric`, `trace`, `code`, `runbook`, `commit`, `alert`, `test`.
 Allowed `severity`: `critical`, `high`, `warning`, `info`.
 Allowed `recommended_action`: `apply_patch`, `rollback_config`, `scale_or_tune`,
 `no_action_needed`.
@@ -188,28 +192,55 @@ class SentinelAgent:
         )
         observations: list[ObservedToolCall] = []
 
-        alert_raw = json.dumps([a.model_dump() for a in record.alerts], default=str)
-        alert_injections = detect_injection_attempts(alert_raw)
-        if alert_injections:
-            warn = f"Prompt injection attempt sanitized in alert payload: {alert_injections}"
-            record.warnings.append(warn)
-            self._store.append_audit_event(
-                incident_id=incident_id,
-                actor="sentinel-sanitizer",
-                action="injection_neutralized",
-                detail=warn,
+        if record.source_type == "test_runner" and record.test_failure is not None:
+            raw_input = json.dumps(record.test_failure.model_dump(), default=str)
+            input_injections = detect_injection_attempts(raw_input)
+            if input_injections:
+                warn = (
+                    "Prompt injection attempt sanitized in test_failure payload: "
+                    f"{input_injections}"
+                )
+                record.warnings.append(warn)
+                self._store.append_audit_event(
+                    incident_id=incident_id,
+                    actor="sentinel-sanitizer",
+                    action="injection_neutralized",
+                    detail=warn,
+                )
+            user_prompt = (
+                f"Investigate incident_id={incident_id} from source_type=test_runner "
+                f"(non-Prometheus CI/test failure) on service={record.service}, "
+                f"runner={record.test_failure.runner}, test_file={record.test_failure.test_file}.\n"
+                "Inspect git commits and source/test files via mcp-repo. Do NOT fabricate "
+                "Prometheus alerts or OpenTelemetry traces if none exist.\n"
+                f"{wrap_untrusted_data('test_runner', raw_input, max_len=6000)}"
             )
+            alert_payload_dict: dict[str, Any] = {
+                "source_type": "test_runner",
+                "test_failure": record.test_failure.model_dump(),
+            }
+        else:
+            alert_raw = json.dumps([a.model_dump() for a in record.alerts], default=str)
+            alert_injections = detect_injection_attempts(alert_raw)
+            if alert_injections:
+                warn = f"Prompt injection attempt sanitized in alert payload: {alert_injections}"
+                record.warnings.append(warn)
+                self._store.append_audit_event(
+                    incident_id=incident_id,
+                    actor="sentinel-sanitizer",
+                    action="injection_neutralized",
+                    detail=warn,
+                )
+            user_prompt = (
+                f"Investigate incident_id={incident_id}, alert={record.alert_name}, "
+                f"service={record.service}.\n"
+                f"{wrap_untrusted_data('alertmanager', alert_raw, max_len=4000)}"
+            )
+            alert_payload_dict = {"alerts": [a.model_dump() for a in record.alerts]}
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": (
-                    f"Investigate incident_id={incident_id}, alert={record.alert_name}, "
-                    f"service={record.service}.\n"
-                    f"{wrap_untrusted_data('alertmanager', alert_raw, max_len=4000)}"
-                ),
-            },
+            {"role": "user", "content": user_prompt},
         ]
 
         final_report: IncidentReport | None = None
@@ -229,12 +260,18 @@ class SentinelAgent:
                             incident_id=incident_id,
                             alert_name=record.alert_name,
                             service=record.service,
-                            alert_payload={"alerts": [a.model_dump() for a in record.alerts]},
+                            alert_payload=alert_payload_dict,
                             available_tools=tools,
                             observations=list(observations),
                             max_tool_calls=max_calls,
                             tool_calls_used=len(record.tool_traces),
                             partial_observability=record.partial_observability,
+                            source_type=record.source_type,
+                            test_failure=(
+                                record.test_failure.model_dump()
+                                if record.test_failure is not None
+                                else None
+                            ),
                         )
                         turn = await self._provider.step(messages, tools, ctx)
                         tracker.add_usage(turn.prompt_tokens, turn.completion_tokens)
@@ -252,12 +289,18 @@ class SentinelAgent:
                                 incident_id=incident_id,
                                 alert_name=record.alert_name,
                                 service=record.service,
-                                alert_payload={"alerts": [a.model_dump() for a in record.alerts]},
+                                alert_payload=alert_payload_dict,
                                 available_tools=[],
                                 observations=list(observations),
                                 max_tool_calls=max_calls,
                                 tool_calls_used=max_calls,
                                 partial_observability=record.partial_observability,
+                                source_type=record.source_type,
+                                test_failure=(
+                                    record.test_failure.model_dump()
+                                    if record.test_failure is not None
+                                    else None
+                                ),
                             )
                             synth = await self._provider.step(messages, [], ctx_final)
                             tracker.add_usage(synth.prompt_tokens, synth.completion_tokens)

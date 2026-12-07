@@ -31,6 +31,7 @@ const REMEDIATION_TYPES: { id: RemediationType; label: string }[] = [
   { id: "db_pool_config", label: "DB Pool Config" },
   { id: "env_config", label: "Env Config" },
   { id: "python_source", label: "Python Source" },
+  { id: "typescript_source", label: "TypeScript Source" },
   { id: "docker_config", label: "Docker Config" },
   { id: "kubernetes_manifest", label: "Kubernetes Manifest" },
 ];

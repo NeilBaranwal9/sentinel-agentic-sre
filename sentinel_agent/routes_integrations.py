@@ -66,6 +66,7 @@ def build_integrations_router(
                 proposal=proposal,
                 repo=target_repo,
                 base_branch=req.base_branch,
+                head_branch=req.head_branch,
                 actor=req.actor,
             )
         except PermissionError as exc:

@@ -4,13 +4,24 @@ import hashlib
 import json
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml  # type: ignore[import-untyped]
 
-from sentinel_agent.remediation.worktree import IsolatedWorktree, validate_safe_patch_path
+from sentinel_agent.remediation.ts_analysis import (
+    extract_expected_received_tokens,
+    extract_test_block_tokens,
+    find_best_scoped_line_replacement,
+)
+from sentinel_agent.remediation.worktree import (
+    ALLOWED_TYPESCRIPT_EXTENSIONS,
+    IsolatedWorktree,
+    validate_safe_patch_path,
+    validate_typescript_commands,
+    validate_typescript_patch_path,
+)
 from sentinel_agent.schemas import (
     IncidentRecord,
     RemediationFileChange,
@@ -57,6 +68,7 @@ class _GeneratedPatchPlan:
     regression_targets: list[str]
     risk_assessment: str
     rollback_strategy: str
+    validated_commands: list[str] = field(default_factory=list)
 
 
 class RemediationEngine:
@@ -72,6 +84,19 @@ class RemediationEngine:
     ) -> RemediationType:
         if requested_type is not None:
             return requested_type
+        if incident.source_type == "test_runner":
+            tf = incident.test_failure
+            cited = incident.report.cited_files if incident.report else []
+            if any(p.endswith(ALLOWED_TYPESCRIPT_EXTENSIONS) for p in cited) or (
+                tf is not None
+                and (
+                    tf.test_file.endswith(ALLOWED_TYPESCRIPT_EXTENSIONS)
+                    or tf.source_hint.endswith(ALLOWED_TYPESCRIPT_EXTENSIONS)
+                    or "npm" in tf.command
+                    or tf.runner in {"vitest", "jest", "tsc", "oxlint"}
+                )
+            ):
+                return "typescript_source"
         cat = incident.report.root_cause_category if incident.report else "unknown"
         mapping: dict[str, RemediationType] = {
             "db_pool_exhaustion": "db_pool_config",
@@ -80,6 +105,7 @@ class RemediationEngine:
             "memory_leak_pressure": "python_source",
             "n_plus_one_query": "python_source",
             "false_positive_traffic_burst": "kubernetes_manifest",
+            "code_regression": "typescript_source",
         }
         return mapping.get(cat, "python_source")
 
@@ -109,11 +135,25 @@ class RemediationEngine:
             unified_diff = wt.unified_diff()
             all_written = [f.relative_path for f in plan.file_changes]
             test_rel_paths = [t.relative_path for t in plan.test_files]
-            validation = wt.run_tests(
-                plan.regression_targets,
-                checked_files=all_written + test_rel_paths,
-                timeout_seconds=self._test_timeout,
-            )
+            if rem_type == "typescript_source":
+                commands = plan.validated_commands or [
+                    "npm test",
+                    "npm run lint",
+                    "npm run build",
+                ]
+                validation = wt.run_typescript_checks(
+                    commands=commands,
+                    checked_files=all_written + test_rel_paths,
+                    timeout_seconds=max(self._test_timeout, 120.0),
+                )
+                validated_commands = [label for label, _ in validate_typescript_commands(commands)]
+            else:
+                validation = wt.run_tests(
+                    plan.regression_targets,
+                    checked_files=all_written + test_rel_paths,
+                    timeout_seconds=self._test_timeout,
+                )
+                validated_commands = []
 
         affected_files = [f.relative_path for f in plan.file_changes]
         tests_added = [t.relative_path for t in plan.test_files]
@@ -138,6 +178,7 @@ class RemediationEngine:
             test_files=plan.test_files,
             validation_passed=validation.passed,
             validation_output=validation.test_output or validation.summary,
+            validated_commands=validated_commands,
             risk_assessment=plan.risk_assessment,
             rollback_strategy=plan.rollback_strategy,
             proposal_hash=p_hash,
@@ -152,13 +193,25 @@ class RemediationEngine:
         test_files: list[RemediationFileChange],
         risk_assessment: str = "Custom patch requires reviewer inspection.",
         rollback_strategy: str = "Revert PR branch or roll back deployment revision.",
+        validation_commands: list[str] | None = None,
     ) -> RemediationProposal:
         """Apply arbitrary candidate edits inside an isolated worktree and verify/reject safely."""
         proposal_id = f"rem-{uuid.uuid4().hex[:10]}"
         branch_name = f"sentinel/validate-{incident.incident_id}-{proposal_id[-6:]}"
 
+        path_validator = (
+            validate_typescript_patch_path
+            if remediation_type == "typescript_source"
+            else validate_safe_patch_path
+        )
         for item in [*file_changes, *test_files]:
-            validate_safe_patch_path(self._repo_root, item.relative_path)
+            path_validator(self._repo_root, item.relative_path)
+
+        validated_commands: list[str] = []
+        if remediation_type == "typescript_source":
+            validated_commands = [
+                label for label, _ in validate_typescript_commands(validation_commands)
+            ]
 
         with IsolatedWorktree(self._repo_root, branch_name) as wt:
             for fc in file_changes:
@@ -167,11 +220,19 @@ class RemediationEngine:
                 wt.write_file(tf.relative_path, tf.content)
             unified_diff = wt.unified_diff()
             test_rel_paths = [t.relative_path for t in test_files]
-            validation = wt.run_tests(
-                test_rel_paths,
-                checked_files=[f.relative_path for f in file_changes] + test_rel_paths,
-                timeout_seconds=self._test_timeout,
-            )
+            checked = [f.relative_path for f in file_changes] + test_rel_paths
+            if remediation_type == "typescript_source":
+                validation = wt.run_typescript_checks(
+                    commands=validated_commands,
+                    checked_files=checked,
+                    timeout_seconds=max(self._test_timeout, 120.0),
+                )
+            else:
+                validation = wt.run_tests(
+                    test_rel_paths,
+                    checked_files=checked,
+                    timeout_seconds=self._test_timeout,
+                )
 
         affected = [f.relative_path for f in file_changes]
         tests_added = [t.relative_path for t in test_files]
@@ -201,6 +262,7 @@ class RemediationEngine:
             test_files=test_files,
             validation_passed=validation.passed,
             validation_output=validation.test_output or validation.summary,
+            validated_commands=validated_commands,
             risk_assessment=risk_assessment,
             rollback_strategy=rollback_strategy,
             proposal_hash=p_hash,
@@ -214,6 +276,8 @@ class RemediationEngine:
         test_path = f"tests/regressions/test_remediation_{safe_id}.py"
         cat = incident.report.root_cause_category if incident.report else "unknown"
 
+        if rem_type == "typescript_source":
+            return self._plan_typescript_source_patch(wt, incident)
         if rem_type == "db_pool_config":
             return self._plan_db_pool_patch(wt, test_path)
         if rem_type == "env_config":
@@ -523,4 +587,137 @@ class RemediationEngine:
             regression_targets=targets,
             risk_assessment="Low risk: additive defensive guard validated by existing + new tests.",
             rollback_strategy=f"Revert patch to {target_path} or redeploy previous image tag.",
+        )
+
+    def _plan_typescript_source_patch(
+        self, wt: IsolatedWorktree, incident: IncidentRecord
+    ) -> _GeneratedPatchPlan:
+        report = incident.report
+        cited = list(report.cited_files) if report else []
+        tf = incident.test_failure
+
+        candidate_sources: list[str] = []
+        for raw_path in [
+            *(cited),
+            *(tf.source_hint.split(",") if tf and tf.source_hint else []),
+        ]:
+            clean = raw_path.strip().replace("\\", "/")
+            if (
+                clean
+                and clean.endswith(ALLOWED_TYPESCRIPT_EXTENSIONS)
+                and not clean.startswith("tests/")
+                and ".test." not in clean
+                and ".spec." not in clean
+            ):
+                validate_typescript_patch_path(wt.path, clean)
+                if (wt.path / clean).exists() and clean not in candidate_sources:
+                    candidate_sources.append(clean)
+
+        # Fallback: map test path tests/foo/bar.test.ts -> src/foo/bar.ts
+        test_file = (tf.test_file if tf else "").replace("\\", "/")
+        if not candidate_sources and test_file:
+            mapped = re.sub(r"^tests/", "src/", test_file)
+            mapped = re.sub(r"\.(test|spec)(\.[jt]sx?)$", r"\2", mapped)
+            if mapped.endswith(ALLOWED_TYPESCRIPT_EXTENSIONS):
+                validate_typescript_patch_path(wt.path, mapped)
+                if (wt.path / mapped).exists():
+                    candidate_sources.append(mapped)
+
+        if not candidate_sources:
+            raise ValueError(
+                "Could not locate an allowlisted .ts/.tsx/.js/.jsx source target for remediation."
+            )
+
+        # 1) Try applying grounded report remediation_diff hunk if lines match verbatim
+        if report and report.remediation_diff:
+            removed = [
+                line[1:]
+                for line in report.remediation_diff.splitlines()
+                if line.startswith("-") and not line.startswith("---")
+            ]
+            added = [
+                line[1:]
+                for line in report.remediation_diff.splitlines()
+                if line.startswith("+") and not line.startswith("+++")
+            ]
+            if removed and len(removed) == len(added):
+                old_chunk = "\n".join(removed)
+                new_chunk = "\n".join(added)
+                for src_rel in candidate_sources:
+                    content = wt.read_file(src_rel)
+                    if content.count(old_chunk) == 1:
+                        return _GeneratedPatchPlan(
+                            remediation_type="typescript_source",
+                            file_changes=[
+                                RemediationFileChange(
+                                    relative_path=src_rel,
+                                    content=content.replace(old_chunk, new_chunk, 1),
+                                    summary=(
+                                        f"Apply grounded diff fix in {src_rel} resolving "
+                                        f"failing test {test_file or incident.alert_name}."
+                                    ),
+                                )
+                            ],
+                            test_files=[],
+                            regression_targets=[],
+                            validated_commands=["npm test", "npm run lint", "npm run build"],
+                            risk_assessment=(
+                                f"Low risk: single surgical patch to {src_rel} verified via "
+                                "isolated worktree npm test, lint, and build."
+                            ),
+                            rollback_strategy=f"Revert branch commit on {src_rel}.",
+                        )
+
+        # 2) Derive deterministic minimal fix from Expected vs Received assertion mismatch
+        failure_blob = "\n".join(
+            part
+            for part in (
+                tf.error_message if tf else "",
+                tf.raw_output if tf else "",
+                report.root_cause_explanation if report else "",
+            )
+            if part
+        )
+        test_content = (
+            wt.read_file(test_file) if test_file and (wt.path / test_file).exists() else ""
+        )
+        block_tokens = extract_test_block_tokens(
+            test_content, tf.test_name if tf else "", failure_blob
+        )
+        pairs = extract_expected_received_tokens(failure_blob)
+
+        for src_rel in candidate_sources:
+            validate_typescript_patch_path(wt.path, src_rel)
+            content = wt.read_file(src_rel)
+            hit = find_best_scoped_line_replacement(content, pairs, block_tokens)
+            if hit is not None:
+                best_idx, _old_line, new_line, act_tok, exp_tok = hit
+                lines = content.splitlines(keepends=True)
+                updated_lines = list(lines)
+                updated_lines[best_idx] = new_line
+                new_content = "".join(updated_lines)
+                return _GeneratedPatchPlan(
+                    remediation_type="typescript_source",
+                    file_changes=[
+                        RemediationFileChange(
+                            relative_path=src_rel,
+                            content=new_content,
+                            summary=(
+                                f"Restore '{exp_tok}' (replacing '{act_tok}') in "
+                                f"{src_rel}:{best_idx + 1}."
+                            ),
+                        )
+                    ],
+                    test_files=[],
+                    regression_targets=[],
+                    validated_commands=["npm test", "npm run lint", "npm run build"],
+                    risk_assessment=(
+                        f"Low risk: minimal token-level fix in {src_rel}:{best_idx + 1} "
+                        "verified by full npm test, oxlint, and TypeScript/Vite build."
+                    ),
+                    rollback_strategy=f"Revert commit on {src_rel}.",
+                )
+
+        raise ValueError(
+            f"Unable to derive a safe deterministic TypeScript patch for {candidate_sources[0]}."
         )
