@@ -16,9 +16,11 @@ from fastapi.responses import StreamingResponse
 from sentinel_agent.agent import SentinelAgent
 from sentinel_agent.config import Settings
 from sentinel_agent.dedup import AlertDeduplicator, extract_alert_identity
+from sentinel_agent.integrations import NotificationService, build_github_client
 from sentinel_agent.llm_provider import LLMProvider
 from sentinel_agent.mcp_client import MCPManagerFactory
 from sentinel_agent.remediation import RemediationEngine
+from sentinel_agent.routes_integrations import build_integrations_router
 from sentinel_agent.schemas import (
     AlertmanagerWebhookPayload,
     ApprovalDecisionRequest,
@@ -62,6 +64,8 @@ def create_app(
         repo_root=Path(cfg.repo_root),
         test_timeout_seconds=cfg.remediation_test_timeout_seconds,
     )
+    github_client = build_github_client(cfg)
+    notifications = NotificationService(settings=cfg, store=store)
     agent = SentinelAgent(
         settings=cfg,
         store=store,
@@ -102,7 +106,19 @@ def create_app(
     app.state.tasks = active_tasks
 
     def _schedule_investigation(incident_id: str) -> None:
-        task: asyncio.Task[IncidentRecord] = asyncio.create_task(agent.investigate(incident_id))
+        async def _run_and_notify() -> IncidentRecord:
+            rec = await agent.investigate(incident_id)
+            if notifications.slack_configured:
+                await notifications.notify_slack(rec, "investigation_completed")
+            if (
+                notifications.pagerduty_configured
+                and rec.report is not None
+                and not rec.report.is_false_positive
+            ):
+                await notifications.notify_pagerduty(rec, "trigger")
+            return rec
+
+        task: asyncio.Task[IncidentRecord] = asyncio.create_task(_run_and_notify())
         active_tasks.add(task)
         task.add_done_callback(active_tasks.discard)
 
@@ -131,6 +147,12 @@ def create_app(
                     action="alert_resolved_notice",
                     detail=f"Alert '{alertname}' resolved webhook received.",
                 )
+                resolved_rec = store.get_incident(existing_id)
+                if resolved_rec is not None:
+                    if notifications.pagerduty_configured:
+                        await notifications.notify_pagerduty(resolved_rec, "resolve")
+                    if notifications.slack_configured:
+                        await notifications.notify_slack(resolved_rec, "incident_resolved")
             return JSONResponse(
                 status_code=200,
                 content={
@@ -245,6 +267,8 @@ def create_app(
             "approval_updated",
             {"status": record.status, "actor": decision.actor, "comment": decision.comment},
         )
+        if notifications.pagerduty_configured:
+            await notifications.notify_pagerduty(record, "acknowledge")
         trace_ids = record.report.cited_trace_ids if record.report else []
         return IncidentDetailResponse(
             incident=record,
@@ -318,6 +342,13 @@ def create_app(
             "remediation_proposed",
             proposal.model_dump(mode="json"),
         )
+        if notifications.slack_configured and proposal.validation_passed:
+            await notifications.notify_slack(
+                record,
+                "remediation_ready",
+                proposal=proposal,
+                idempotency_suffix=proposal.proposal_id,
+            )
         return proposal
 
     @app.get("/remediations", response_model=list[RemediationProposal])
@@ -364,6 +395,16 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         broker.publish(updated.incident_id, "remediation_updated", updated.model_dump(mode="json"))
         return updated
+
+    app.include_router(
+        build_integrations_router(
+            settings=cfg,
+            store=store,
+            broker=broker,
+            github_client=github_client,
+            notifications=notifications,
+        )
+    )
 
     @app.get("/evals/latest")
     async def get_latest_evals() -> dict[str, Any]:
