@@ -1,0 +1,70 @@
+groups:
+  - name: sentinel_service_alerts
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          (
+            sum by (service) (rate(http_requests_total{status=~"5.."}[1m]))
+            /
+            clamp_min(sum by (service) (rate(http_requests_total[1m])), 0.001)
+          ) > 0.10
+          and sum by (service) (rate(http_requests_total{status=~"5.."}[1m])) > 0.05
+        for: 5s
+        labels:
+          severity: critical
+        annotations:
+          summary: "High HTTP 5xx error rate on {{ $labels.service }}"
+          description: "Service {{ $labels.service }} 5xx error ratio exceeded 10%."
+
+      - alert: DBPoolExhausted
+        expr: db_pool_checked_out{service="order-service"} >= 5
+        for: 5s
+        labels:
+          severity: critical
+          service: order-service
+        annotations:
+          summary: "PostgreSQL connection pool exhausted on order-service"
+          description: "db_pool_checked_out reached pool capacity (5/5)."
+
+      - alert: HighP95Latency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le, service) (rate(http_request_duration_seconds_bucket[1m]))
+          ) > 0.5
+        for: 5s
+        labels:
+          severity: high
+        annotations:
+          summary: "High p95 latency on {{ $labels.service }}"
+          description: "p95 HTTP latency exceeded 500ms on {{ $labels.service }}."
+
+      - alert: HighMemoryUsage
+        expr: |
+          memory_leak_retained_bytes{service="order-service"} > 15000000
+          or
+          process_resident_memory_bytes{service="order-service"} > 250000000
+        for: 5s
+        labels:
+          severity: high
+          service: order-service
+        annotations:
+          summary: "High memory pressure on {{ $labels.service }}"
+          description: "Memory footprint / retained leak buffer exceeded threshold on {{ $labels.service }}."
+
+      - alert: HighRequestRate
+        expr: |
+          sum by (service) (rate(http_requests_total{service="api-gateway"}[30s])) > 2.0
+          and
+          (
+            sum by (service) (rate(http_requests_total{service="api-gateway",status=~"5.."}[30s]))
+            /
+            clamp_min(sum by (service) (rate(http_requests_total{service="api-gateway"}[30s])), 0.001)
+          ) < 0.02
+        for: 5s
+        labels:
+          severity: warning
+          service: api-gateway
+        annotations:
+          summary: "High healthy request rate on {{ $labels.service }}"
+          description: "Request rate spiked above 2 RPS on {{ $labels.service }} with <2% errors."

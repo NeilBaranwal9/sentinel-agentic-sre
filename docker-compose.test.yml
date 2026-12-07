@@ -1,0 +1,11 @@
+# Compose override for automated live E2E & integration test runs.
+# Shortens alert deduplication cooldown so back-to-back fault scenarios
+# can trigger fresh investigations rapidly in CI / E2E suites.
+services:
+  sentinel-agent:
+    environment:
+      LLM_PROVIDER: mock_replay
+      LLM_MODEL: mock-sentinel-v1
+      DEDUP_COOLDOWN_SECONDS: "2"
+      AGENT_MAX_TOOL_CALLS: "10"
+      AGENT_TIMEOUT_SECONDS: "45"

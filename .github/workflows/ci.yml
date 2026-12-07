@@ -1,0 +1,85 @@
+name: Sentinel CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  backend-and-evals:
+    name: Backend Lint, Typecheck, Tests & Eval Gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run Ruff lint & format check
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Run strict Mypy type checks
+        run: mypy sentinel_agent mcp_servers services evals
+
+      - name: Run Unit, Contract, Security, and Load suites (>=85% coverage)
+        run: |
+          pytest tests/unit tests/contract tests/security tests/load \
+            --cov=sentinel_agent --cov=mcp_servers \
+            --cov-fail-under=85 \
+            -v
+
+      - name: Run Multi-Axis Evaluation Harness (mock_replay)
+        run: python -m evals.harness --mode in_process
+
+      - name: Enforce CI Regression Gates
+        run: python -m evals.check_gates
+
+      - name: Upload Evaluation Scorecard Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-eval-scorecard
+          path: |
+            evals/results/latest_report.json
+            evals/results/latest_scorecard.md
+
+  frontend:
+    name: Frontend Typecheck, Tests & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Run Vitest component & API tests
+        run: npm test -- --run
+
+      - name: Build production bundle
+        run: npm run build

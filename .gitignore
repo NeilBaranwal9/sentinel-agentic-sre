@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Local secrets & keys (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*
+
+# Local runtime databases & artifacts
+*.db
+*.sqlite
+*.sqlite3
+evals/results/*.json
+evals/results/*.md
+!evals/results/.gitkeep
+!evals/results/latest_report.json
+!evals/results/latest_scorecard.md
+
+# Terraform
+infra/terraform/.terraform/
+infra/terraform/*.tfstate
+infra/terraform/*.tfstate.*
+infra/terraform/*.tfvars
+!infra/terraform/terraform.tfvars.example
+infra/terraform/.terraform.lock.hcl
+infra/terraform/tfplan
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

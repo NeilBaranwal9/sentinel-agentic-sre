@@ -1,0 +1,94 @@
+name: Sentinel AWS Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target deployment environment"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      apply:
+        description: "Apply Terraform changes (false runs plan only)"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  validate-and-build-ecr:
+    name: Validate Terraform & Build ECR Images
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+
+      - name: Terraform Format & Validate
+        working-directory: infra/terraform
+        run: |
+          terraform init -backend=false
+          terraform fmt -check -recursive
+          terraform validate
+
+      - name: Configure AWS Credentials via GitHub OIDC
+        if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR & Push Immutable SHA Images
+        if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' && inputs.apply == true }}
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and Push Sentinel Service Images
+        if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' && inputs.apply == true }}
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: sha-${{ github.sha }}
+          ENV_NAME: ${{ inputs.environment }}
+        run: |
+          declare -A DOCKERFILES=(
+            ["api-gateway"]="services/api_gateway/Dockerfile"
+            ["order-service"]="services/order_service/Dockerfile"
+            ["inventory-service"]="services/inventory_service/Dockerfile"
+            ["mcp-prometheus"]="mcp_servers/prometheus_mcp/Dockerfile"
+            ["mcp-otel"]="mcp_servers/otel_mcp/Dockerfile"
+            ["mcp-repo"]="mcp_servers/repo_mcp/Dockerfile"
+            ["sentinel-agent"]="sentinel_agent/Dockerfile"
+            ["sentinel-ui"]="frontend/Dockerfile"
+          )
+          for svc in "${!DOCKERFILES[@]}"; do
+            repo="$REGISTRY/sentinel-${ENV_NAME}/${svc}"
+            docker build -t "${repo}:${IMAGE_TAG}" -f "${DOCKERFILES[$svc]}" .
+            docker push "${repo}:${IMAGE_TAG}"
+          done
+
+      - name: Terraform Plan / Apply (Gated by Environment Approval)
+        if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' }}
+        working-directory: infra/terraform
+        env:
+          TF_VAR_environment: ${{ inputs.environment }}
+          TF_VAR_image_tag: sha-${{ github.sha }}
+        run: |
+          terraform init
+          terraform plan -out=tfplan
+          if [ "${{ inputs.apply }}" = "true" ]; then
+            terraform apply -auto-approve tfplan
+          fi
