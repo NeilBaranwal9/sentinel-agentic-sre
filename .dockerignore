@@ -11,3 +11,7 @@ infra/terraform/.terraform
 evals/results
 *.db
 .env
+brag-output
+brag-output-*
+docs/demo
+.hyperframes

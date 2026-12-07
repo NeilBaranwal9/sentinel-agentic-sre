@@ -55,3 +55,8 @@ infra/terraform/tfplan
 Thumbs.db
 .vscode/
 .idea/
+
+# /brag & HyperFrames scratch/build intermediates (keep clean final assets under docs/demo/ only)
+brag-output/
+brag-output-*/
+.hyperframes/

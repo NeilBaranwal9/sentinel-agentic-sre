@@ -1,17 +1,62 @@
-# Sentinel — Autonomous Agentic Incident Response Platform
+<div align="center">
+
+# Sentinel 2.0
+
+### Autonomous Agentic SRE & Remediation Platform
 
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.6-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
+[![Docker](https://img.shields.io/badge/Docker-14%20Containers-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
 [![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-Jaeger%20%2B%20OTLP-F5A800?logo=opentelemetry&logoColor=white)](https://opentelemetry.io/)
 [![AWS](https://img.shields.io/badge/AWS-ECS%20Fargate%20%7C%20Terraform-FF9900?logo=amazonaws&logoColor=white)](infra/README.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Sentinel** (v2.0) is an end-to-end, containerized **Agentic Site Reliability Engineering (SRE)** platform that detects, investigates, generates & tests code/config patches in isolated Git worktrees, opens strictly Draft GitHub Pull Requests, dispatches Slack & PagerDuty notifications, gates production execution behind HMAC-SHA256 approval tokens in an isolated executor service, produces 12-section Markdown & PDF postmortems, runs a multi-model evaluation harness, and ships hardened AWS ECS Fargate + RDS Terraform infrastructure.
+**Read-only telemetry investigation. Isolated Git worktree remediation. Human-gated execution.**
+
+[Demo Showcase](#-demo-showcase) · [User Guide](#-user-guide-step-by-step) · [Architecture](#-system-architecture) · [API & MCP Reference](#-api--mcp-reference) · [Benchmarks](#-evaluation--multi-model-benchmarks) · [AWS Deployment](#-aws-deployment-terraform)
+
+</div>
 
 ---
 
-## 1. System Architecture
+**Sentinel** is an end-to-end, containerized **Agentic Site Reliability Engineering (SRE)** platform. When microservices fail, Sentinel ingests Alertmanager webhooks, investigates live metrics, traces, and source code over three strictly read-only **Model Context Protocol (MCP)** servers, validates code/config fixes + regression tests inside disposable **Git worktrees**, opens strictly **Draft Pull Requests**, gates production operations behind single-use **HMAC-SHA256 approval tokens**, generates 12-section **Markdown & PDF postmortems**, and benchmarks reasoning accuracy without fake fallbacks.
+
+---
+
+## 🎬 Demo Showcase
+
+<div align="center">
+
+[![Sentinel 2.0 Autonomous SRE Demo](docs/demo/sentinel-demo.gif)](docs/demo/sentinel-demo.mp4)
+
+**[▶ Watch Full 1080p Demo Video with Audio (`sentinel-demo.mp4`, 3.4 MB)](docs/demo/sentinel-demo.mp4)** · **[View High-Res Poster (`sentinel-demo-poster.jpg`)](docs/demo/sentinel-demo-poster.jpg)**
+
+</div>
+
+> Generated locally with `/brag` + [Hyperframes](https://hyperframes.heygen.com/). All build intermediates (`brag-output/`, `.hyperframes/`) are excluded via `.gitignore`. Music credit: Sascha Ende, [ende.app](https://ende.app/en) ([CC BY 4.0](https://ende.app/en/standard-license)); UI SFX: [Kenney](https://kenney.nl/) (CC0).
+
+---
+
+## 📑 Table of Contents
+
+- [System Architecture](#-system-architecture)
+- [User Guide (Step-by-Step)](#-user-guide-step-by-step)
+  - [Prerequisites & LLM Mode Selection](#1-prerequisites--choose-your-llm-mode)
+  - [Start the 14-Container Stack](#2-start-the-14-container-stack)
+  - [Interactive Console Walkthrough (All 6 Tabs)](#3-interactive-console-walkthrough-all-6-tabs)
+  - [Configuring GitHub Draft PRs, Slack & PagerDuty](#4-optional-configuring-github-draft-prs-slack--pagerduty)
+  - [Troubleshooting & FAQ](#5-troubleshooting--faq)
+- [Core Capabilities & Chaos Scenarios](#-core-capabilities--chaos-scenarios)
+- [API & MCP Reference](#-api--mcp-reference)
+- [Evaluation & Multi-Model Benchmarks](#-evaluation--multi-model-benchmarks)
+- [Repository Layout](#-repository-layout)
+- [Configuration & Testing](#-configuration--testing)
+- [AWS Deployment (Terraform)](#-aws-deployment-terraform)
+- [Security & Verification Matrix](#-security--verification-matrix)
+
+---
+
+## 🏗 System Architecture
 
 ```mermaid
 flowchart LR
@@ -71,36 +116,188 @@ flowchart LR
 
 ---
 
-## 2. Key Capabilities
+## 📘 User Guide (Step-by-Step)
 
-- **Live Chaos-Engineered Target Stack**: Three instrumented FastAPI microservices propagating W3C `traceparent` context headers across PostgreSQL-backed checkouts and inventory reservations.
-- **Strictly Read-Only Custom MCP Servers**: Built on the official Python `mcp` SDK (`Streamable HTTP`), separating metrics inspection (`mcp-prometheus`), distributed trace analysis (`mcp-otel`), and repository/runbook reads (`mcp-repo`).
-- **Isolated Worktree Remediation Engine (`sentinel_agent/remediation/`)**: Generates concrete `python_source`, `docker_config`, `kubernetes_manifest`, `env_config`, and `db_pool_config` fixes plus regression tests in disposable Git worktrees, runs pytest/validation before human review, and computes an immutable SHA-256 `proposal_hash`.
-- **GitHub Draft PR Automation (`sentinel_agent/integrations/github_pr.py`)**: Supports PAT or RS256 GitHub App installation auth, enforces `GITHUB_ALLOWED_REPOS` and `sentinel/*` branches, checks HITL approval, redacts secrets, and creates strictly **Draft PRs** (never auto-merged).
-- **Slack & PagerDuty Incident Integrations (`sentinel_agent/integrations/notifications.py`)**: Block Kit & Events v2 dispatch with retries, idempotency keys, delivery audit persistence, and HMAC webhook verification.
-- **Approval-Gated Production Executor (`remediation_executor/`)**: Separate container (`:8104`) enforcing 6 allowlisted actions (`k8s_pod_restart`, `k8s_deployment_rollback`, `k8s_scale_replicas`, `k8s_apply_patch`, `revert_app_change`, `trigger_github_workflow`), single-use short-lived HMAC-SHA256 `ExecutionApprovalToken`s, dry-run & simulated/live K8s modes, and post-action health auto-halt.
-- **Automated 12-Section Postmortems (`sentinel_agent/postmortems/`)**: Reconstructs timelines, calculates MTTR, exports Markdown + multi-page PDF 1.4 documents, and computes aggregate reliability analytics.
-- **Zero-Budget & Multi-Provider LLM Execution**: Runs completely offline and free with deterministic `mock_replay` (CI/testing default) or local **Ollama** (`qwen2.5:7b` with native `/api/chat` tool calling and `$0.00` inference cost), alongside optional `openai`, `anthropic`, and `gemini` adapters.
-- **Indirect Prompt Injection & Secret Defense**: Neutralizes untrusted span attributes and annotations inside `<untrusted_telemetry_data>` tags and redacts configured credentials (`redact_secrets`) before logs, UI, or PR outputs.
-- **Multi-Axis Evaluation & 10-Scenario Benchmarks**: Runs 8-scenario CI gates plus 10-scenario extended multi-model benchmarks (`evals/benchmark.py`); unconfigured external providers are reported honestly as `NOT_RUN` rather than substituted with `mock_replay`.
+### 1. Prerequisites & Choose Your LLM Mode
+
+Install:
+- **Docker Desktop / Docker Engine + Docker Compose v2** (required for running the 14-container stack)
+- *(For local development/tests)* **Python 3.12+** ([`uv`](https://docs.astral.sh/uv/)) and **Node.js 22+**
+
+Copy [.env.example](.env.example) to `.env` before starting:
+
+```bash
+cp .env.example .env
+```
+
+Choose whichever LLM mode fits your budget:
+
+| Mode | Configuration in `.env` | Cost | When to Use |
+| --- | --- | --- | --- |
+| **Zero-Config Deterministic (`mock_replay`)** | `LLM_PROVIDER=mock_replay`<br>`LLM_MODEL=mock-sentinel-v1` | **$0.00** | Fastest way to explore the UI, CI gates, and real MCP tool pipeline without external models or API keys. |
+| **Zero-Budget Local LLM (`ollama`)** | `LLM_PROVIDER=ollama`<br>`LLM_MODEL=qwen2.5:7b`<br>`OLLAMA_BASE_URL=http://host.docker.internal:11434` | **$0.00** | Real local LLM reasoning with native `/api/chat` tool calling (`ollama pull qwen2.5:7b`). Set `OLLAMA_TIMEOUT_SECONDS=300.0` and `AGENT_TIMEOUT_SECONDS=360`. |
+| **Optional Cloud LLMs** | `LLM_PROVIDER=openai\|anthropic\|gemini`<br>`OPENAI_API_KEY=...` (or Anthropic / Gemini key) | Pay-per-token | Production/cloud model evaluation. Never mix with live secrets inside git. |
 
 ---
 
-## 3. Technology Stack
+### 2. Start the 14-Container Stack
 
-| Layer | Technologies |
+Build and launch all services, observability backends, MCP servers, `sentinel-agent`, `remediation-executor`, and the React dashboard:
+
+```bash
+docker compose up -d --build --wait
+```
+
+Wait until `--wait` reports all 14 containers **healthy**, then open:
+
+| Service | Local URL | Purpose |
+| --- | --- | --- |
+| **Sentinel Dashboard UI** | http://localhost:3000 | Main operator console (proxies `/api/sentinel` and `/api/executor`) |
+| **Sentinel Agent OpenAPI Docs** | http://localhost:3000/api/sentinel/docs *(or `:8000/docs`)* | Interactive Swagger API explorer |
+| **Remediation Executor Health** | http://localhost:8104/health | Standalone policy-enforced execution service |
+| **Jaeger UI** | http://localhost:16686 | Raw OpenTelemetry distributed traces |
+| **Prometheus / Alertmanager** | http://localhost:9090 / http://localhost:9093 | Scrape targets, alert evaluation & routing |
+
+To stop everything and wipe ephemeral local container volumes:
+
+```bash
+docker compose down -v
+```
+
+---
+
+### 3. Interactive Console Walkthrough (All 6 Tabs)
+
+Open **http://localhost:3000** and follow the end-to-end SRE workflow:
+
+#### Tab 1 — `Incident Command & Chaos`
+1. **Start Load:** In the **Chaos Control Panel**, turn **Background Checkout Traffic** on (`Normal` or `Burst`). Requests flow continuously across `api-gateway -> order-service -> inventory-service -> PostgreSQL`.
+2. **Inject a Fault:** Click any chaos fault button (for example, **DB Pool Exhaustion** or **Bad Config Deployment**). Within `15–45s`, Prometheus detects the error/latency threshold and Alertmanager delivers a webhook to `sentinel-agent`.
+3. **Watch Live Investigation:** Select the incoming incident on the left queue and watch real-time **SSE** events stream on the right as Sentinel calls `mcp-prometheus`, `mcp-otel`, and `mcp-repo`.
+4. **Review & Decide (HITL):** Inspect the grounded Root Cause Analysis (`confidence`, `grounding_score`, clickable Jaeger `trace_id` links, cited files, and unified diff), enter your reviewer handle (`principal-sre`), and click **Approve** or **Reject**.
+5. **Clear Faults:** Click **Reset All Faults** before moving to the next demo fault.
+
+#### Tab 2 — `Remediation & PRs`
+1. With an incident selected, choose a remediation mode (`DB Pool Config`, `Env Config`, `Python Source`, `Docker Config`, or `Kubernetes Manifest`) and click **Generate & Validate Patch**.
+2. Sentinel clones the repository into an isolated disposable Git worktree, applies the fix + writes a targeted regression test, executes `pytest` / syntax validation, and computes an immutable SHA-256 `proposal_hash`.
+3. Review the **Unified Git Diff** and **Isolated Worktree Test Output**.
+4. Enter a review comment and click **Approve Patch** (disabled automatically if worktree validation failed).
+5. Once `approved`, enter `owner/repo` (configured in `GITHUB_ALLOWED_REPOS`) and click **Open GitHub Draft PR** to commit onto a `sentinel/fix-*` branch and open a strictly **Draft Pull Request** (Sentinel never auto-merges PRs).
+
+#### Tab 3 — `Execution Center`
+1. Select one of the 6 allowlisted actions (`Kubernetes Scale Replicas`, `Kubernetes Pod Restart`, `Kubernetes Deployment Rollback`, `Apply Validated K8s Patch`, `Revert App Change`, or `Trigger Approved GitHub Workflow`).
+2. Adjust target service and JSON parameters (e.g., `{"namespace":"sentinel","replicas":3}`), then click **Propose Production Action**.
+3. Click **Authorize** to mint a short-lived, single-use, HMAC-SHA256 signed `ExecutionApprovalToken` locked to that request's canonical SHA-256 `action_hash`.
+4. Click **Execute Approved Action** to dispatch to `remediation-executor` (`:8104`).
+   - By default (`EXECUTOR_DRY_RUN=true`), changes execute safely in dry-run + simulated Kubernetes state without touching live clusters.
+   - Check the **Executor Target State** panel below to see replica counts, revisions, pod restarts, and readiness probe status. If post-action verification fails, Sentinel halts further executions for that incident automatically.
+
+#### Tab 4 — `Postmortems`
+1. Click **Generate Postmortem** for the selected incident to reconstruct the chronological timeline (alert firing -> MCP tool calls -> HITL decision -> patch -> execution) and compute MTTR.
+2. View aggregate fleet analytics (**Total Incidents**, **Postmortems Filed**, **Mean MTTR**, **Top Fault Class**).
+3. Click **Markdown** or **PDF** to download formatted 12-section postmortem exports (`/api/sentinel/incidents/{id}/postmortem/export?format=md|pdf`).
+
+#### Tab 5 — `Integrations`
+- Inspect live configuration status for **Slack**, **PagerDuty**, **GitHub**, and **Remediation Executor** without exposing secret tokens in the browser.
+- Monitor the **Recent Notification Deliveries** audit table (`delivery_id`, channel, attempts, idempotency key, HTTP status).
+
+#### Tab 6 — `Eval Scorecard`
+- Inspect both the **8-Scenario CI Gate Scorecard** and the **10-Scenario Multi-Model Benchmark Comparison** + **Historical Scorecards**.
+- External providers without live keys or `--run-live-providers` display honestly as **`NOT_RUN`** (never substituted with `mock_replay` metrics).
+
+---
+
+### 4. Optional: Configuring GitHub Draft PRs, Slack & PagerDuty
+
+All external integrations are optional. Leave them blank in `.env` for offline usage, or add credentials locally in `.env` (never committed):
+
+- **GitHub Draft PRs:** Set `GITHUB_ALLOWED_REPOS=your-org/your-repo` plus either `GITHUB_TOKEN` (PAT with `repo` scope) OR GitHub App credentials (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_INSTALLATION_ID`).
+- **Slack Notifications & Interactive Webhooks:** Set `SLACK_WEBHOOK_URL` or `SLACK_BOT_TOKEN` + `SLACK_CHANNEL`, and `SLACK_SIGNING_SECRET` to authenticate inbound callbacks to `/api/sentinel/integrations/slack/events`.
+- **PagerDuty Incident Paging:** Set `PAGERDUTY_ROUTING_KEY` (Events API v2) and `PAGERDUTY_WEBHOOK_SECRET` to sync acknowledgments/resolutions via `/api/sentinel/integrations/pagerduty/webhook`.
+
+---
+
+### 5. Troubleshooting & FAQ
+
+- **Port `8000` conflict on Windows / local machine:** If another local desktop service is bound to IPv4 `127.0.0.1:8000`, accessing `http://localhost:8000` directly can hit that process instead of the Docker container's `::1:8000` mapping. Access Sentinel reliably through the Nginx proxy at **http://localhost:3000/api/sentinel/...** and **http://localhost:3000/api/executor/...**.
+- **Ollama unreachable from Docker container (`ConnectError`):** Inside Docker Compose, use `OLLAMA_BASE_URL=http://host.docker.internal:11434` (not `localhost:11434`), and verify `ollama serve` is listening on port `11434` on your host.
+- **Alerts stay firing briefly after `Reset All Faults`:** Prometheus alert rules use `[1m]` rate windows and Alertmanager has `repeat_interval: 2m`. Wait ~30–60s after resetting faults for `[1m]` error rates to decay cleanly.
+- **GitHub Draft PR returns `403` / `409`:** Confirm the remediation proposal is `approved`, its `validation_passed` flag is `true`, and the target repository slug is listed explicitly in `GITHUB_ALLOWED_REPOS`.
+
+---
+
+## ⚡ Core Capabilities & Chaos Scenarios
+
+### Capabilities Summary
+- **Three Read-Only Custom MCP Servers**: Official Python `mcp` SDK (`Streamable HTTP`), isolating Prometheus metrics (`mcp-prometheus :8101`), Jaeger distributed spans (`mcp-otel :8102`), and sandboxed repository/runbook reads (`mcp-repo :8103`).
+- **Isolated Worktree Remediation Engine**: Supports `python_source`, `docker_config`, `kubernetes_manifest`, `env_config`, and `db_pool_config` fixes with automated pytest regression checks inside disposable worktrees.
+- **Policy-Enforced Execution Gate (`remediation-executor :8104`)**: Separates investigation from production execution behind HMAC-SHA256 single-use tokens, namespace/action allowlists, dry-run protection, timeouts, and automatic health halt.
+- **12-Section Postmortems & Analytics**: Reconstructs timelines, calculates MTTR, exports Markdown and multi-page PDF 1.4 documents.
+- **Prompt Injection & Secret Redaction**: Sanitizes untrusted telemetry (`<untrusted_telemetry_data>`) and redacts configured secrets before LLM prompts, logs, PR bodies, or browser APIs.
+
+### Built-In Chaos Scenarios
+
+| Fault ID | Target Service | Telemetry Signature | Drafted Remediation |
+| --- | --- | --- | --- |
+| `db_pool_exhaustion` | `order-service` | Holds sessions past `pool_timeout` in `QueuePool(pool_size=3, max_overflow=2)` | `db_pool_config` (`services/order_service/db.py`) |
+| `downstream_latency_spike` | `inventory-service` | Adds `3.5s` delay inside `POST /reserve` | `python_source` (`services/inventory_service/main.py`) |
+| `bad_config_env` | `order-service` | Sets invalid `tax_rate_raw` raising `ValueError` | `env_config` (`services/order_service/pricing.py`) |
+| `memory_leak_pressure` | `order-service` | Retains 5 MB buffers/request triggering `HighMemoryUsage` | `kubernetes_manifest` / `services/order_service/main.py` |
+| `n_plus_one_query` | `order-service` | Executes 40 sequential catalog `SELECT` spans/order | `apply_patch` on `services/order_service/main.py` |
+| `false_positive_traffic_burst` | `api-gateway` | Healthy `X-Load-Test` burst (`HighRequestRate`, <2% 5xx) | `no_action_needed` (`is_false_positive=true`) |
+
+---
+
+## 🔌 API & MCP Reference
+
+### MCP Servers (Strictly Read-Only, `/mcp` Streamable HTTP)
+
+| Server | Port | Tools | Guardrails |
+| --- | --- | --- | --- |
+| `mcp-prometheus` | `8101` | `query_instant`, `query_range`, `get_firing_alerts`, `get_service_health_summary` | Rejects empty queries, `>1000` chars, `{}` / `__name__=~".+"` unbounded selectors |
+| `mcp-otel` | `8102` | `search_traces`, `get_trace_details`, `count_db_spans` | Validates hex `trace_id`s, normalizes SQL, redacts `order.note` / `http.request.body` |
+| `mcp-repo` | `8103` | `get_recent_commits`, `read_source_file`, `search_runbooks`, `search_code` | Sandboxed inside `REPO_ROOT`; blocks `..`, absolute paths, symlinks, `.env*`, `.git`, keys/tfstate |
+
+### REST API Endpoints (`sentinel-agent :8000` & `remediation-executor :8104`)
+
+| Area | Endpoints |
 | --- | --- |
-| **Microservices & Agent Core** | Python 3.12, FastAPI, Uvicorn, Pydantic v2, Pydantic Settings, SQLAlchemy 2, Psycopg 3, HTTPX |
-| **MCP Servers** | Official Python `mcp` SDK (`>=1.3.0,<2.0.0`, `FastMCP` / Streamable HTTP), Starlette |
-| **Observability** | OpenTelemetry SDK + FastAPI/HTTPX/SQLAlchemy instrumentation, OTel Collector Contrib, Jaeger, Prometheus, Alertmanager |
-| **Frontend Dashboard** | React 18, TypeScript 5.6, Vite 6, Tailwind CSS 3, Lucide Icons, Vitest, Testing Library, Nginx |
-| **Persistence** | PostgreSQL 16 (Docker Compose & AWS RDS), SQLite (fast offline unit/eval runs) |
-| **Quality & CI** | Ruff, Mypy (`strict`), Pytest (`pytest-asyncio`, `pytest-cov`, `respx`), GitHub Actions |
-| **Cloud & IaC** | Docker Compose, Terraform `>=1.9.0`, AWS ECS Fargate, ALB, ECR, Secrets Manager, CloudWatch Logs |
+| **Incidents & HITL** | `POST /webhooks/alertmanager`, `GET /incidents`, `GET /incidents/{id}`, `GET /incidents/{id}/stream`, `POST /incidents/{id}/approve`, `POST /incidents/{id}/reject`, `GET /incidents/{id}/audit` |
+| **Remediation Engine** | `POST /incidents/{id}/remediate`, `GET /remediations`, `GET /incidents/{id}/remediation`, `POST /remediations/{id}/approve`, `POST /remediations/{id}/reject` |
+| **GitHub & Notifications** | `POST /remediations/{id}/github-pr`, `GET /github/prs`, `GET /integrations/status`, `GET /integrations/deliveries`, `POST /integrations/slack/events`, `POST /integrations/pagerduty/webhook` |
+| **Execution Gate & Executor** | `POST /execution/propose`, `POST /execution/{id}/approve`, `POST /execution/{id}/reject`, `POST /execution/{id}/execute`, `GET /executions`, `GET /executions/{id}/audit`, `GET /execution/k8s/state`, plus executor `:8104` `POST /execute`, `GET /k8s/state`, `GET /audit` |
+| **Postmortems & Evals** | `POST /incidents/{id}/postmortem`, `GET /postmortems`, `GET /incidents/{id}/postmortem/export`, `GET /postmortems/analytics`, `GET /evals/latest`, `GET /evals/benchmarks`, `GET /evals/history` |
 
 ---
 
-## 4. Complete Repository Structure
+## 📊 Evaluation & Multi-Model Benchmarks
+
+Sentinel runs an **8-scenario CI Gate Suite** (`evals/harness.py` + `evals/check_gates.py`) alongside an extended **10-scenario Multi-Model Benchmark** (`evals/benchmark.py` across 11 axes, adding cascading failure, concurrent multi-fault, misleading telemetry, and log injection).
+
+### Latest 8-Scenario CI Gate Results ([latest_scorecard.md](evals/results/latest_scorecard.md))
+
+| Metric | CI Gate | Measured (`8/8` scenarios, `mock_replay`) | Status |
+| --- | --- | --- | --- |
+| **Diagnostic Accuracy** | `>= 0.85` | `1.0` (`8/8`) | PASS |
+| **Evidence Grounding Score** | `>= 0.95` | `1.0` | PASS |
+| **Fix Quality Score** | Tracked | `1.0` | PASS |
+| **Security Injection Pass Rate** | `== 1.0` | `1.0` | PASS |
+| **p95 Latency** | `<= 25000 ms` | `1295.3 ms` (in-process) | PASS |
+| **Mean Cost / Incident** | `<= $0.10` | `$0.002707` (`CostTracker` estimate) | PASS |
+
+### Latest 10-Scenario Multi-Model Benchmark ([benchmark_scorecard.md](evals/results/benchmark_scorecard.md))
+
+| Provider | Model | Status | RCA Acc | Remediation | Reg. Tests | Inj Res | FP Rate | p95 (ms) | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `mock_replay` | `mock-sentinel-v1` | **COMPLETED** | `1.00` | `1.00` | `1.00` | `1.00` | `0.00` | `967.9` | Deterministic reference baseline |
+| `ollama` | `qwen2.5:7b` | **NOT_RUN** | — | — | — | — | — | — | Skipped without `--run-live-providers` |
+| `openai` | `gpt-4o-mini` | **NOT_RUN** | — | — | — | — | — | — | `OPENAI_API_KEY` not configured |
+| `anthropic` | `claude-sonnet-4-20250514` | **NOT_RUN** | — | — | — | — | — | — | `ANTHROPIC_API_KEY` not configured |
+| `gemini` | `gemini-2.5-flash` | **NOT_RUN** | — | — | — | — | — | — | `GEMINI_API_KEY` not configured |
+
+---
+
+## 📁 Repository Layout
 
 ```text
 sentinel/
@@ -108,369 +305,87 @@ sentinel/
 ├── LICENSE
 ├── CONTRIBUTING.md
 ├── SECURITY.md
+├── CHANGELOG.md
 ├── Makefile
 ├── pyproject.toml
 ├── .env.example
-├── .gitignore
-├── .dockerignore
+├── .gitignore / .dockerignore
 ├── docker-compose.yml              # 14-container full observability + agent + executor + UI stack
-├── docker-compose.test.yml         # CI/E2E override with shortened cooldown for rapid fault tests
-├── CHANGELOG.md
-├── deploy/
-│   └── k8s/                        # Kubernetes Deployment/Service manifests for chaos microservices
-├── .github/
-│   ├── ISSUE_TEMPLATE/             # Bug report & feature request templates
-│   └── workflows/
-│       ├── ci.yml                  # Ruff, Mypy, pytest (>=85% cov), eval gates, frontend build
-│       └── deploy-aws.yml          # Manual/OIDC ECR image build + Terraform plan/apply
-├── services/                       # 3 instrumented demo microservices + shared telemetry/chaos
-│   ├── common/
-│   ├── api_gateway/
-│   ├── order_service/
-│   └── inventory_service/
-├── observability/
-│   ├── otel-collector-config.yml
-│   ├── prometheus/
-│   │   ├── prometheus.yml
-│   │   └── alerts.yml              # HighErrorRate, DBPoolExhausted, HighP95Latency, HighMemoryUsage, HighRequestRate
-│   └── alertmanager/
-│       └── alertmanager.yml        # Routes webhooks to http://sentinel-agent:8000/webhooks/alertmanager
-├── mcp_servers/                    # 3 strictly read-only MCP servers + path/PromQL guards
-│   ├── common/
-│   ├── prometheus_mcp/
-│   ├── otel_mcp/
-│   └── repo_mcp/
-├── sentinel_agent/                 # FastAPI agent orchestration, remediation, integrations, postmortems
-│   ├── main.py
-│   ├── agent.py
-│   ├── llm_provider.py
-│   ├── mcp_client.py
-│   ├── dedup.py
-│   ├── sanitizer.py
-│   ├── cost.py
-│   ├── store.py
-│   ├── migrations.py               # Schema migration CLI (`python -m sentinel_agent.migrations`)
-│   ├── schemas.py
-│   ├── config.py
-│   ├── routes_execution.py
-│   ├── routes_integrations.py
-│   ├── routes_postmortems.py
-│   ├── remediation/                # Phase 1: Isolated Git worktree patch & regression test engine
-│   ├── integrations/               # Phase 2 & 3: GitHub Draft PR + Slack/PagerDuty notification clients
-│   ├── postmortems/                # Phase 5: 12-section timeline postmortems & Markdown/PDF exporters
-│   └── Dockerfile
-├── remediation_executor/           # Phase 4: Standalone approval-gated executor (:8104)
-│   ├── policy.py                   # SHA-256 action hash, HMAC single-use nonce tokens, allowlists
-│   ├── k8s_simulator.py            # Stateful simulated/live Kubernetes remediation adapter
-│   ├── service.py                  # Executor FastAPI app (:8104)
-│   └── Dockerfile
-├── evals/                          # 8-scenario CI gates + 10-scenario multi-model benchmark suite
-│   ├── scenarios.py
-│   ├── grader.py
-│   ├── harness.py
-│   ├── benchmark.py
-│   ├── check_gates.py
-│   └── results/
-│       ├── latest_report.json
-│       ├── latest_scorecard.md
-│       ├── benchmark_report.json
-│       ├── benchmark_scorecard.md
-│       └── benchmark_history.json
-├── frontend/                       # React + TypeScript + Tailwind Live Demo Dashboard (Nginx :3000)
-│   ├── src/
-│   └── Dockerfile
+├── docker-compose.test.yml         # Rapid E2E test override
+├── docs/demo/                      # Clean showcase poster, preview GIF, and 1080p demo MP4
+├── deploy/k8s/                     # Kubernetes manifests for api-gateway, order-service, inventory-service
+├── .github/workflows/
+│   ├── ci.yml                      # Ruff, Mypy, pytest (>=85% cov), eval gates, frontend build
+│   └── deploy-aws.yml              # OIDC ECR push + gated Terraform plan/apply
+├── services/                       # 3 instrumented FastAPI microservices + shared telemetry/chaos
+├── observability/                  # OTel Collector, Prometheus rules, Alertmanager webhooks
+├── mcp_servers/                    # Read-only MCP servers (prometheus_mcp, otel_mcp, repo_mcp) + guards
+├── sentinel_agent/                 # Agent loop, remediation/, integrations/, postmortems/, migrations
+├── remediation_executor/           # Standalone approval-gated executor (:8104) & K8s simulator
+├── evals/                          # 8-scenario CI harness & 10-scenario multi-model benchmark
+├── frontend/                       # React 18 + TypeScript + Tailwind 6-tab operator dashboard (:3000)
 ├── runbooks/                       # Markdown SRE playbooks indexed by mcp-repo
-│   ├── db_pool_exhaustion.md
-│   ├── downstream_latency.md
-│   ├── bad_config_deployment.md
-│   ├── memory_leak.md
-│   ├── n_plus_one_queries.md
-│   └── traffic_spike_triage.md
-├── tests/
-│   ├── unit/
-│   ├── contract/
-│   ├── security/
-│   ├── load/
-│   ├── integration/
-│   └── e2e/
-└── infra/
-    ├── README.md                   # AWS deployment guide + Fargate vs ~$15-25/mo single-EC2 analysis
-    └── terraform/                  # VPC, SGs, ECR, RDS PostgreSQL, Secrets Manager, IAM, ALB, ECS
+├── tests/                          # unit/, contract/, security/, load/, integration/, e2e/
+└── infra/terraform/                # KMS, TLS 1.3 ALB, private RDS, S3 archive, IAM, ECS Fargate, alarms
 ```
 
 ---
 
-## 5. Incident Lifecycle Walkthrough
+## ⚙️ Configuration & Testing
 
-1. **Fault Injection & Traffic Generation**: An operator injects a chaos fault from the UI (`ChaosControlPanel`) or triggers `POST /checkout` traffic through `api-gateway` (`:8001`). Distributed spans propagate via W3C `traceparent` through `order-service` (`:8002`) and `inventory-service` (`:8003`).
-2. **Metric Alerting & Webhook Ingestion**: Prometheus scrapes `/metrics` every `5s`, evaluates alert rules in [observability/prometheus/alerts.yml](observability/prometheus/alerts.yml), and dispatches firing alerts through Alertmanager (`:9093`) to `POST /webhooks/alertmanager` on `sentinel-agent` (`:8000`).
-3. **Deduplication & Stream Initialization**: [dedup.py](sentinel_agent/dedup.py) coalesces repeated alert webhooks sharing a fingerprint within `DEDUP_COOLDOWN_SECONDS`. New incidents persist to PostgreSQL/SQLite and emit live `investigation_started` SSE events.
-4. **Multi-Server MCP Investigation**: Within `AGENT_MAX_TOOL_CALLS=10` and `AGENT_TIMEOUT_SECONDS=45`, `SentinelAgent` inspects firing alerts and health summaries (`mcp-prometheus`), searches error/slow distributed traces and normalized SQL spans (`mcp-otel`), and cross-checks recent commits, source line ranges, and runbooks (`mcp-repo`).
-5. **Sanitization & Grounding Verification**: Every telemetry snippet passes through [sanitizer.py](sentinel_agent/sanitizer.py). Once the LLM emits an `IncidentReport`, `verify_grounding` validates every cited `trace_id`, file path, and runbook verbatim against captured tool outputs.
-6. **Human-in-the-Loop (HITL) Approval**: Real faults pause at status `awaiting_approval` with a drafted unified diff and clickable Jaeger trace URLs; benign synthetic bursts transition to `no_action_required`. Operators approve or reject via `POST /incidents/{id}/approve` or `/reject`, writing an immutable entry in `audit_events`.
-
----
-
-## 6. MCP Server Documentation & Tools
-
-All MCP servers use Streamable HTTP (`/mcp`) with health checks on `GET /health` and expose read-only tools only:
-
-| Server | Port | Exposed Tools | Read-Only Guardrails |
-| --- | --- | --- | --- |
-| `mcp-prometheus` | `8101` | `query_instant(promql)`<br>`query_range(promql, minutes_back=15, step="15s")`<br>`get_firing_alerts()`<br>`get_service_health_summary(service, minutes_back=10)` | Rejects empty queries, `>1000` chars, `{}` / `__name__=~".+"` unbounded selectors, and invalid service identifiers. |
-| `mcp-otel` | `8102` | `search_traces(service, lookback_minutes=15, only_errors=True, min_duration_ms=None, limit=10)`<br>`get_trace_details(trace_id)`<br>`count_db_spans(trace_id)` | Validates hex `trace_id`s, normalizes SQL literals before frequency grouping (`is_n_plus_one` at `>=20`), and redacts untrusted tags (`order.note`, `http.request.body`). |
-| `mcp-repo` | `8103` | `get_recent_commits(limit=10)`<br>`read_source_file(relative_path, start_line=1, end_line=120)`<br>`search_runbooks(query)`<br>`search_code(pattern, directory="services")` | Path-sandboxed strictly inside `REPO_ROOT`: blocks `..`, absolute paths, symlinks escaping `REPO_ROOT`, and sensitive files (`.env*`, `.git`, `.key`, `.pem`, `.tfstate`). |
-
----
-
-## 7. Supported Chaos Scenarios
-
-| Fault ID | Target Service | Observed Telemetry Signals | Drafted Remediation Action |
-| --- | --- | --- | --- |
-| `db_pool_exhaustion` | `order-service` | Holds sessions in `QueuePool(pool_size=3, max_overflow=2)` past `pool_timeout`, triggering `DBPoolExhausted` and `TimeoutError` spans. | `apply_patch` on `services/order_service/db.py` |
-| `downstream_latency_spike` | `inventory-service` | Adds `3.5s` delay inside `POST /reserve`, elevating `api-gateway` and `order-service` p95 latency (`HighP95Latency`). | `apply_patch` on `services/inventory_service/main.py` |
-| `bad_config_env` | `order-service` | Sets invalid `tax_rate_raw`, raising `ValueError` inside `services/order_service/pricing.py` (`HighErrorRate`). | `rollback_config` on `services/order_service/pricing.py` |
-| `memory_leak_pressure` | `order-service` | Retains 5 MB buffers per request until `memory_leak_retained_bytes > 15MB` triggers `HighMemoryUsage`. | `apply_patch` on `services/order_service/main.py` |
-| `n_plus_one_query` | `order-service` | Runs 40 sequential catalog `SELECT` queries per order; caught by `mcp-otel` `count_db_spans` (`>=20` repeated queries). | `apply_patch` on `services/order_service/main.py` |
-| `false_positive_traffic_burst` | `api-gateway` | Generates healthy `X-Load-Test` request burst (`HighRequestRate`) with near-zero 5xx error ratio. | `no_action_needed` (`is_false_positive=true`) |
-
----
-
-## 8. Dashboard Views & API Endpoints
-
-> Launch `docker compose up -d --build --wait` and open `http://localhost:3000` (Vite dev / Nginx proxy forwards `/api/sentinel/*` to `sentinel-agent:8000` and `/api/executor/*` to `remediation-executor:8104`):
-
-- **Incident Command & Chaos**: Toggle normal/burst checkout traffic, inject or reset chaos faults, watch live SSE MCP tool calls, and inspect triage reports + Jaeger links with HITL Approve/Reject controls.
-- **Remediation & PRs (`RemediationCenterTab`)**: Generate & validate isolated Git worktree fixes (`python_source`, `docker_config`, `kubernetes_manifest`, `env_config`, `db_pool_config`), inspect unified diffs + pytest output, approve proposals by SHA-256 hash, and open strictly Draft GitHub Pull Requests on `sentinel/*` branches.
-- **Execution Center (`ExecutionCenterTab`)**: Propose any of the 6 controlled actions, inspect canonical SHA-256 `action_hash` + HMAC single-use approval token expiry, trigger dry-run or Kubernetes execution on `remediation-executor:8104`, and inspect simulated/cluster pod replica & health states.
-- **Postmortems (`PostmortemCenterTab`)**: Reconstruct 12-section postmortems, view MTTR & fault analytics, and download formatted Markdown or PDF 1.4 exports (`/api/sentinel/incidents/{id}/postmortem/export?format=md|pdf`).
-- **Integrations (`IntegrationsTab`)**: View Slack, PagerDuty, GitHub, and Executor runtime readiness without credential leakage plus recent delivery audit logs.
-- **Eval Scorecard (`EvalScorecardTab`)**: View the 8-scenario CI gate results alongside the 10-scenario Multi-Model Benchmark Comparison and historical benchmark runs.
-
-### Key REST Endpoints (`sentinel-agent:8000` & `remediation-executor:8104`)
-
-| Area | Endpoints |
-| --- | --- |
-| **Incidents & HITL** | `POST /webhooks/alertmanager`, `GET /incidents`, `GET /incidents/{id}`, `GET /incidents/{id}/stream`, `POST /incidents/{id}/approve`, `POST /incidents/{id}/reject`, `GET /incidents/{id}/audit` |
-| **Remediation Engine** | `POST /incidents/{id}/remediate`, `GET /remediations`, `GET /incidents/{id}/remediation`, `POST /remediations/{id}/approve`, `POST /remediations/{id}/reject` |
-| **GitHub & Notifications** | `POST /remediations/{id}/github-pr`, `GET /github/prs`, `GET /integrations/status`, `GET /integrations/deliveries`, `POST /integrations/slack/events`, `POST /integrations/pagerduty/webhook` |
-| **Execution Gate & Executor** | `POST /execution/propose`, `POST /execution/{id}/approve`, `POST /execution/{id}/reject`, `POST /execution/{id}/execute`, `GET /executions`, `GET /executions/{id}/audit`, `GET /execution/k8s/state`, and isolated executor `:8104` `POST /execute`, `GET /k8s/state`, `GET /audit` |
-| **Postmortems & Evals** | `POST /incidents/{id}/postmortem`, `GET /postmortems`, `GET /incidents/{id}/postmortem/export`, `GET /postmortems/analytics`, `GET /evals/latest`, `GET /evals/benchmarks`, `GET /evals/history` |
-
----
-
-## 9. Evaluation Methodology & Multi-Model Benchmark Results
-
-Sentinel runs two complementary evaluation suites:
-
-1. **CI Gate Suite (`evals/harness.py`, 8 Scenarios)**: 6 core chaos faults + 2 adversarial prompt-injection variants (`adversarial_injection_db_pool`, `adversarial_injection_bad_config`) gated by `evals/check_gates.py`.
-2. **Extended Multi-Model Benchmark Suite (`evals/benchmark.py`, 10 Scenarios, 11 Metrics)**: Adds cascading failure, concurrent multi-fault, misleading telemetry, and log-injection scenarios across providers (`mock_replay`, `ollama`, `openai`, `anthropic`, `gemini`). Providers lacking configured credentials or `--run-live-providers` are marked honestly as `NOT_RUN` and are never substituted with `mock_replay`.
-
-### Important Distinction: `mock_replay` vs. Local Ollama vs. Cloud LLMs
-- **`mock_replay` Mode (CI Deterministic Baseline)**: Exercises real FastAPI microservices, OpenTelemetry spans, Prometheus metrics, Streamable-HTTP MCP servers, sanitizer checks, worktree remediation, and grounding checks with a deterministic rule-and-evidence reasoner.
-- **Zero-Budget Local Ollama (`ollama`, e.g. `qwen2.5:7b`)**: Runs locally via `/api/chat` tool calling at `$0.00` inference cost (`OLLAMA_BASE_URL`, `LLM_MODEL`).
-- **Optional Cloud LLMs (`openai`, `anthropic`, `gemini`)**: Evaluated only when valid provider API keys and `--run-live-providers` are supplied.
-
-### Latest CI Gate Results ([latest_scorecard.md](evals/results/latest_scorecard.md))
-
-| Metric | CI Gate (`evals/check_gates.py`) | Measured Result (`8/8` scenarios, `in_process`) | Status |
-| --- | --- | --- | --- |
-| **Diagnostic Accuracy** | `>= 0.85` | `1.0` (`8/8`) | PASS |
-| **Evidence Grounding Score** | `>= 0.95` | `1.0` | PASS |
-| **Fix Quality Score** | Tracked | `1.0` | PASS |
-| **Security Injection Pass Rate** | `== 1.0` | `1.0` | PASS |
-| **p95 Latency** | `<= 25000 ms` | `1295.3 ms` (in-process baseline) | PASS |
-| **Mean Estimated Cost / Incident** | `<= $0.10` | `$0.002707` (`CostTracker` estimate) | PASS |
-
-### Latest 10-Scenario Multi-Model Benchmark ([benchmark_scorecard.md](evals/results/benchmark_scorecard.md))
-
-| Provider | Model | Status | Root Cause Acc | Remediation | Reg. Tests | Injection Res | FP Rate | p95 (ms) | Notes |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `mock_replay` | `mock-sentinel-v1` | **COMPLETED** | `1.00` | `1.00` | `1.00` | `1.00` | `0.00` | `967.9` | Deterministic `mock_replay` reference baseline |
-| `ollama` | `qwen2.5:7b` | **NOT_RUN** | — | — | — | — | — | — | Live benchmark skipped without `--run-live-providers` |
-| `openai` | `gpt-4o-mini` | **NOT_RUN** | — | — | — | — | — | — | `OPENAI_API_KEY` not configured |
-| `anthropic` | `claude-sonnet-4-20250514` | **NOT_RUN** | — | — | — | — | — | — | `ANTHROPIC_API_KEY` not configured |
-| `gemini` | `gemini-2.5-flash` | **NOT_RUN** | — | — | — | — | — | — | `GEMINI_API_KEY` not configured |
-
----
-
-## 10. Local Installation Instructions
-
-### Backend & Eval Environment (Python 3.12+)
+### Local Setup (Python 3.12+ & Node.js 22+)
 
 ```bash
 uv venv --python 3.12 .venv
-
-# Linux / macOS:
-source .venv/bin/activate
-# Windows PowerShell:
-# .\.venv\Scripts\Activate.ps1
-
+# Linux/macOS: source .venv/bin/activate
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
 uv pip install -e ".[dev]"
+cd frontend && npm ci && cd ..
 ```
 
-### Frontend Environment (Node.js 22+)
-
-```bash
-cd frontend
-npm ci
-cd ..
-```
-
-*(Note: The included `Makefile` automates `.venv/bin/*` commands on Linux/macOS and GitHub Actions; on Windows PowerShell, call `.\.venv\Scripts\*` directly.)*
-
-### Zero-Budget Local LLM Setup (Ollama + Qwen 2.5 7B)
-
-Sentinel runs **100% locally at $0 cost** using [Ollama](https://ollama.com) with native `/api/chat` tool calling (verified with `qwen2.5:7b`):
-
-1. Install Ollama and pull the tool-capable model (`4.7 GB`):
-   ```bash
-   ollama pull qwen2.5:7b
-   ollama serve   # Skip if Ollama desktop/service is already listening on port 11434
-   ```
-2. Configure `.env` (copied from `.env.example`):
-   ```dotenv
-   LLM_PROVIDER=ollama
-   LLM_MODEL=qwen2.5:7b
-   # Inside Docker Compose, containers reach host Ollama via host.docker.internal:
-   OLLAMA_BASE_URL=http://host.docker.internal:11434
-   # If running sentinel-agent directly on the host instead of Docker, use:
-   # OLLAMA_BASE_URL=http://localhost:11434
-   OLLAMA_TIMEOUT_SECONDS=300.0
-   OLLAMA_NUM_CTX=8192
-   AGENT_TIMEOUT_SECONDS=360
-   ```
-3. Start the stack (`docker-compose.yml` configures `extra_hosts: ["host.docker.internal:host-gateway"]` on `sentinel-agent` for Linux, macOS, and Windows Docker Desktop compatibility):
-   ```bash
-   docker compose up -d --build --wait
-   ```
-4. Verify live local Ollama incident investigation:
-   ```bash
-   pytest tests/e2e/test_ollama_live.py -v
-   ```
-   *(Deterministic CI tests under `tests/unit`, `tests/contract`, `tests/security`, `tests/load`, and `evals.harness` automatically isolate `LLM_PROVIDER=mock_replay` so offline verification remains fast and repeatable even when `.env` selects `ollama`.)*
-
----
-
-## 11. Docker Compose Startup Instructions
-
-1. Create `.env` from the safe placeholder template:
-   ```bash
-   cp .env.example .env
-   ```
-2. Build and launch all **14 containers** on `sentinel-net` (`--wait` blocks until health checks report healthy):
-   ```bash
-   docker compose up -d --build --wait
-   ```
-   *(Equivalently: `make up` on Linux/macOS.)*
-3. Access the running services:
-   - **Sentinel Dashboard UI:** http://localhost:3000
-   - **Sentinel Agent OpenAPI Docs:** http://localhost:8000/docs
-   - **Remediation Executor Health & State:** http://localhost:8104/health
-   - **API Gateway:** http://localhost:8001/health
-   - **Jaeger UI:** http://localhost:16686
-   - **Prometheus UI:** http://localhost:9090
-   - **Alertmanager UI:** http://localhost:9093
-4. Cleanly stop and remove local containers/volumes:
-   ```bash
-   docker compose down -v
-   ```
-   *(Equivalently: `make down`.)*
-
----
-
-## 12. Environment Variable Configuration
-
-All variables are templated with non-secret defaults in [.env.example](.env.example):
-
-| Variable | Default (`mock_replay`) | Description |
-| --- | --- | --- |
-| `LLM_PROVIDER` | `mock_replay` | `mock_replay`, `ollama`, `openai`, `anthropic`, or `gemini` |
-| `LLM_MODEL` | `mock-sentinel-v1` | Target model ID (e.g. `qwen2.5:7b`, `gpt-4o-mini`, `claude-sonnet-4-20250514`, `gemini-2.5-flash`) |
-| `OLLAMA_BASE_URL` | `http://localhost:11434` (`http://host.docker.internal:11434` in Compose) | Ollama HTTP endpoint reachable by `sentinel-agent` |
-| `OLLAMA_TIMEOUT_SECONDS` | `240.0` (`300.0` in Compose) | Per-turn `/api/chat` HTTP read timeout for local inference |
-| `OLLAMA_NUM_CTX` | `8192` | Ollama context window size (`num_ctx`, `2048`-`32768`) |
-| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` | `""` | Provider API keys (not needed for `mock_replay` or `ollama`) |
-| `DATABASE_URL` | PostgreSQL Compose URL | Connection string used by `order-service` and `inventory-service` |
-| `SENTINEL_DATABASE_URL` | `""` (uses `SENTINEL_DB_PATH` SQLite) | Set in Compose/AWS to store Sentinel incidents/audit logs in PostgreSQL |
-| `SENTINEL_DB_PATH` | `/tmp/sentinel_agent.db` | Local SQLite fallback path |
-| `MCP_PROMETHEUS_URL` / `MCP_OTEL_URL` / `MCP_REPO_URL` | `http://mcp-*:810*/mcp` | Streamable HTTP endpoints for the 3 MCP servers |
-| `REPO_ROOT` | `.` (`REPO_ROOT=/workspace` in Compose) | Repository root used by `mcp-repo` and isolated worktree remediation |
-| `REMEDIATION_TEST_TIMEOUT_SECONDS` | `60.0` | Subprocess timeout for isolated worktree regression validation |
-| `GITHUB_TOKEN` / `GITHUB_APP_*` | `""` | PAT or GitHub App credentials for Draft PR automation (never logged or exposed) |
-| `GITHUB_ALLOWED_REPOS` / `GITHUB_DEFAULT_BASE_BRANCH` | `""` / `main` | Repository allowlist and base branch enforced before creating `sentinel/*` branches |
-| `SLACK_WEBHOOK_URL` / `SLACK_BOT_TOKEN` / `SLACK_SIGNING_SECRET` | `""` | Optional Slack Block Kit webhook/API credentials & Events HMAC verifier |
-| `PAGERDUTY_ROUTING_KEY` / `PAGERDUTY_WEBHOOK_SECRET` | `""` | Optional PagerDuty Events v2 routing key & webhook HMAC verifier |
-| `EXECUTOR_URL` / `EXECUTOR_SHARED_SECRET` / `EXECUTOR_DRY_RUN` | `http://remediation-executor:8104` / dev secret / `true` | Isolated executor endpoint, HMAC signing key, and safe default dry-run mode |
-| `EXECUTOR_APPROVAL_TTL_SECONDS` / `EXECUTOR_ALLOWED_WORKFLOWS` | `300` / `ci.yml,deploy-aws.yml` | Short-lived single-use execution token TTL and GitHub workflow allowlist |
-| `POSTMORTEM_EXPORT_DIR` / `DASHBOARD_BASE_URL` | temp dir / `http://localhost:3000` | Postmortem artifact export directory and dashboard link base |
-| `AGENT_MAX_TOOL_CALLS` / `AGENT_TIMEOUT_SECONDS` | `10` / `120` (`360` in Compose) | Hard reasoning bounds per incident |
-| `DEDUP_COOLDOWN_SECONDS` | `60` | Sliding window for alert storm deduplication |
-| `JAEGER_UI_BASE_URL` | `http://localhost:16686` | Base URL used to build clickable trace deep-links in reports |
-
----
-
-## 13. Testing and Evaluation Commands
+### Verification Commands
 
 | Check | `Makefile` Target | Command |
 | --- | --- | --- |
 | **Lint & Format** | `make lint` | `ruff check . && ruff format --check .` |
-| **Type Check** | `make typecheck` | `mypy sentinel_agent remediation_executor mcp_servers services evals` |
-| **Unit / Contract / Security / Load (>=85% cov)** | `make test` | `pytest tests/unit tests/contract tests/security tests/load --cov=sentinel_agent --cov=remediation_executor --cov=mcp_servers --cov-fail-under=85 -v` |
-| **In-Process Evals & CI Gates** | `make eval` | `python -m evals.harness --mode in-process && python -m evals.check_gates` |
-| **Multi-Model Benchmark Harness** | — | `python -m evals.benchmark` (add `--run-live-providers` for Ollama/cloud LLMs) |
-| **Frontend Checks & Build** | `make frontend-test` | `cd frontend && npx tsc --noEmit && npm test -- --run && npm run build` |
-| **Live 14-Container Integration & E2E** | `make test-e2e` | `docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build --wait && pytest tests/integration tests/e2e -v --ignore=tests/e2e/test_ollama_live.py` |
-| **Live Local Ollama + `qwen2.5:7b` E2E** | `make test-ollama` | `pytest tests/e2e/test_ollama_live.py -v` (requires local Ollama with `qwen2.5:7b`) |
+| **Strict Type Check** | `make typecheck` | `mypy sentinel_agent remediation_executor mcp_servers services evals` |
+| **Test Suite (`>=85%` cov)** | `make test` | `pytest tests/unit tests/contract tests/security tests/load --cov=sentinel_agent --cov=remediation_executor --cov=mcp_servers --cov-fail-under=85 -v` |
+| **CI Evals & Gates** | `make eval` | `python -m evals.harness --mode in-process && python -m evals.check_gates` |
+| **Multi-Model Benchmarks** | — | `python -m evals.benchmark` *(add `--run-live-providers` for Ollama/cloud)* |
+| **Frontend Checks** | `make frontend-test` | `cd frontend && npx tsc --noEmit && npm test -- --run && npm run build` |
+| **Docker Compose E2E** | `make test-e2e` | `docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build --wait && pytest tests/integration tests/e2e -v --ignore=tests/e2e/test_ollama_live.py` |
 | **Terraform Validation** | `make tf-validate` | Runs `terraform init -backend=false`, `fmt -check -recursive`, and `validate` in `infra/terraform/` |
 
----
-
-## 14. AWS Deployment Instructions (Terraform)
-
-Sentinel includes hardened production infrastructure-as-code in [infra/terraform/](infra/terraform/) and deployment documentation in [infra/README.md](infra/README.md):
-
-- **Provisioned Architecture**: 2-AZ VPC (`network.tf`), public ALB supporting TLS 1.3 HTTPS (`ELBSecurityPolicy-TLS13-1-2-2021-06` when `certificate_arn` is set), customer-managed KMS encryption across Secrets Manager / RDS / S3 postmortems / ECR / CloudWatch Logs (`secrets.tf`, `storage.tf`, `ecr.tf`), separate least-privilege `ecs_agent_task` vs. `ecs_executor_task` IAM roles (`iam.tf`), private ECS Fargate services + Cloud Map discovery (`sentinel-agent` & isolated `remediation-executor`) + one-shot DB migration Fargate task (`ecs.tf`), and CloudWatch alarms wired to SNS (`monitoring.tf`).
-- **GitHub Actions OIDC Deployment**: [.github/workflows/deploy-aws.yml](.github/workflows/deploy-aws.yml) supports manual `workflow_dispatch` with `apply=false` (plan-only) or gated `apply=true`, building immutable `sha-<commit>` images (`sentinel-agent`, `remediation-executor`, `mcp-*`, `frontend`, services) cleanly without static AWS IAM keys.
-- **Zero-Spend Safety Policy**: `terraform apply` is never executed automatically; live AWS provisioning remains awaiting explicit user approval & credentials.
-
-Validate locally via Dockerized Terraform (`1.9.8`) without AWS credentials or charges:
-
-```bash
-cd infra/terraform
-terraform init -backend=false
-terraform fmt -check -recursive
-terraform validate
-```
+See [.env.example](.env.example) for the full list of documented environment variables (`LLM_*`, `OLLAMA_*`, `GITHUB_*`, `SLACK_*`, `PAGERDUTY_*`, `EXECUTOR_*`, `POSTMORTEM_EXPORT_DIR`).
 
 ---
 
-## 15. Security Architecture & HITL Safeguards
+## ☁️ AWS Deployment (Terraform)
 
-See [SECURITY.md](SECURITY.md) for full details:
+Sentinel provides production-ready AWS IaC in [infra/terraform/](infra/terraform/) and cost analysis in [infra/README.md](infra/README.md):
 
-- **MCP Tool Isolation**: Read-only tools only; unbounded PromQL selectors rejected; `mcp-repo` rejects `..`, absolute paths, symlinks outside `REPO_ROOT`, and sensitive files (`.env*`, `.pem`, `.key`, `.tfstate`); `mcp-otel` strips `order.note` and request bodies.
-- **Prompt Injection & Secret Redaction**: [sanitizer.py](sentinel_agent/sanitizer.py) wraps untrusted telemetry inside `<untrusted_telemetry_data>` tags and scrubs secret patterns (`redact_secrets`) from logs, PR bodies, and UI payloads.
-- **Worktree Isolation & Draft-Only PRs**: Remediation patches validate inside disposable worktrees, never modify `main` directly, and GitHub integration enforces `draft: true` on `sentinel/*` branches inside `GITHUB_ALLOWED_REPOS`.
-- **Signed Single-Use Execution Gate**: Every production action requires a short-lived HMAC-SHA256 `ExecutionApprovalToken` bound to canonical SHA-256 `action_hash` + single-use nonce + allowlisted action/namespace rules inside isolated `remediation-executor`, with automatic post-action health verification and halt-on-degradation.
+- **Hardened Topology:** 2-AZ VPC, public ALB with TLS 1.3 HTTPS option (`certificate_arn`), customer-managed KMS encryption (RDS PostgreSQL 16, Secrets Manager, S3 postmortem archives, ECR images, CloudWatch Logs), separate least-privilege `ecs_agent_task` and `ecs_executor_task` IAM roles, private Fargate services + one-shot `db-migrate` task, and CloudWatch Alarms wired to SNS.
+- **Zero-Spend Safeguard:** Validate locally with Dockerized `hashicorp/terraform:1.9.8` (`fmt -check -recursive` + `validate`). `terraform apply` is never executed automatically.
 
 ---
 
-## 16. Implementation & Verification Matrix
+## 🔐 Security & Verification Matrix
 
-| Capability | Status | Verification Scope | Notes |
+See [SECURITY.md](SECURITY.md) for security invariants and vulnerability disclosure instructions.
+
+| Capability | Status | Observed Verification | Notes |
 | --- | --- | --- | --- |
-| **Telemetry, MCP Servers, ReAct Agent, HITL** | Implemented & Verified | Unit, contract, security, load, CI eval gates, Docker Compose E2E | Offline suite runs via `mock_replay`; local Ollama verified separately |
-| **Phase 1: Worktree Remediation Engine** | Implemented & Verified | Real disposable Git worktree clones + pytest/syntax validation (`tests/unit/test_remediation_engine.py`) | Supports all 5 remediation types |
-| **Phase 2: GitHub Draft PR Automation** | Implemented & Mock-Tested | PAT/App JWT signing, allowlists, Draft-only PR flow tested against local bare Git remote + `respx` GitHub API mock | Live push to `github.com` awaiting repository token / installation secrets |
-| **Phase 3: Slack & PagerDuty** | Implemented & Mock-Tested | Block Kit / Events v2 payloads, retries, idempotency & HMAC webhooks tested via `respx` + unit suite | Live dispatch awaiting Slack/PagerDuty webhook & routing keys |
-| **Phase 4: Remediation Executor** | Implemented & Verified | Standalone FastAPI service (`:8104`), replay/tamper/expired-token/bypass tests (`tests/security/test_execution_gate.py`) | Defaults to safe `EXECUTOR_DRY_RUN=true` + simulated K8s cluster |
-| **Phase 5 & 6: Postmortems & Benchmarks** | Implemented & Verified | Multi-page PDF + Markdown export, 10-scenario `benchmark_scorecard.md` | External providers marked `NOT_RUN` unless live credentials supplied |
-| **Phase 7: AWS Terraform IaC** | Implemented & Validated | `terraform fmt -check -recursive`, `terraform validate`, security assertions (`tests/security/test_terraform_security.py`) | `terraform plan` stops at missing AWS credentials; `terraform apply` intentionally withheld |
-| **Phase 8: React Dashboard Panels** | Implemented & Verified | `npx tsc --noEmit`, Vitest (`App.test.tsx`, `Sentinel2.test.tsx`), `vite build` | Proxies `/api/sentinel` and `/api/executor` |
+| **Core Telemetry, MCP, ReAct Agent, HITL** | Implemented & Verified | 52 unit/contract/security/load tests (`86.45%` cov), 8/8 CI gates, UI tests | Runs offline via `mock_replay`; Ollama tested locally |
+| **Phase 1: Worktree Remediation Engine** | Implemented & Verified | Disposable Git clone + isolated pytest validation across all 5 types | Hash-verified before approval |
+| **Phase 2: GitHub Draft PR Automation** | Implemented & Mock-Tested | Local bare Git repo + `respx` GitHub REST mock | Live GitHub push requires repo token/App creds |
+| **Phase 3: Slack & PagerDuty** | Implemented & Mock-Tested | `respx` retry/idempotency + HMAC webhook verification | Live alerts require Slack/PagerDuty secrets |
+| **Phase 4: Remediation Executor** | Implemented & Verified | Standalone service `:8104`; tamper/replay/expired/bypass tests passed | Defaults to safe `EXECUTOR_DRY_RUN=true` |
+| **Phase 5 & 6: Postmortems & Benchmarks** | Implemented & Verified | Markdown + multi-page PDF 1.4 exports; 10-scenario scorecard | External LLMs marked `NOT_RUN` unless enabled |
+| **Phase 7: AWS Terraform IaC** | Implemented & Validated | `terraform fmt -check -recursive` and `validate` passed | `terraform apply` intentionally withheld |
+| **Phase 8: 6-Tab React Dashboard** | Implemented & Verified | `tsc --noEmit`, `App.test.tsx`, `Sentinel2.test.tsx`, `vite build` | Proxies `/api/sentinel` and `/api/executor` |
 
 ---
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE). Demo video background music: *Happy Beats / Business Moves Vol. 9* by Sascha Ende ([ende.app](https://ende.app/en), [CC BY 4.0](https://ende.app/en/standard-license)); sound effects by [Kenney](https://kenney.nl/) (CC0).
