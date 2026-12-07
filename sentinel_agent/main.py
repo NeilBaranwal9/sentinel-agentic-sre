@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -20,6 +21,7 @@ from sentinel_agent.integrations import NotificationService, build_github_client
 from sentinel_agent.llm_provider import LLMProvider
 from sentinel_agent.mcp_client import MCPManagerFactory
 from sentinel_agent.remediation import RemediationEngine
+from sentinel_agent.routes_execution import build_execution_router
 from sentinel_agent.routes_integrations import build_integrations_router
 from sentinel_agent.schemas import (
     AlertmanagerWebhookPayload,
@@ -53,6 +55,7 @@ def create_app(
     settings: Settings | None = None,
     provider: LLMProvider | None = None,
     mcp_factory: MCPManagerFactory | None = None,
+    executor_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     """Create configured Sentinel Agent FastAPI application."""
     _configure_logging()
@@ -403,6 +406,15 @@ def create_app(
             broker=broker,
             github_client=github_client,
             notifications=notifications,
+        )
+    )
+    app.include_router(
+        build_execution_router(
+            settings=cfg,
+            store=store,
+            broker=broker,
+            notifications=notifications,
+            executor_client=executor_client,
         )
     )
 
