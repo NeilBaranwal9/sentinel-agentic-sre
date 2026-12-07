@@ -5,7 +5,7 @@
 If you discover a security vulnerability in Sentinel (such as an MCP sandbox bypass, prompt-injection escape, HITL gate bypass, or secret exposure), **please do not open a public GitHub issue with exploit details**.
 
 Instead, report vulnerabilities privately to the repository maintainer via GitHub Security Advisories (`Security` -> `Advisories` -> `Report a vulnerability` in this repository). Include:
-- Affected component (`mcp_servers/repo_mcp`, `sentinel_agent/sanitizer.py`, `infra/terraform`, etc.)
+- Affected component (`mcp_servers/repo_mcp`, `sentinel_agent/sanitizer.py`, `remediation_executor`, `infra/terraform`, etc.)
 - Steps to reproduce or proof-of-concept test case
 - Potential impact
 
@@ -22,12 +22,13 @@ Sentinel is built around defense-in-depth for autonomous AI agents operating on 
    - `mcp-otel` redacts untrusted request body / note attributes (`order.note`, `http.request.body`, `x-order-note`) at the collector/MCP boundary.
 2. **Indirect Prompt Injection Defense (`sentinel_agent/sanitizer.py`)**:
    - Control/ANSI sequences, instruction-override patterns, role impersonation (`system:`, `assistant:`), ChatML tokens, and XML delimiter breakouts (`</untrusted_telemetry_data>`) are neutralized and isolated inside strict boundary tags.
-   - Injection attempts are recorded cleanly in immutable audit logs.
+   - Injection attempts and detected secret patterns are stripped (`redact_secrets`) before reaching LLM prompts, logs, PR bodies, or the browser UI.
 3. **Human-in-the-Loop (HITL) Gate & Immutable Audit Trail**:
-   - Sentinel never auto-applies code diffs, restarts containers, or mutates infrastructure.
-   - Every proposed remediation remains in `awaiting_approval` until an operator explicitly calls `/incidents/{id}/approve` or `/incidents/{id}/reject`.
-   - All workflow and operator transitions are appended to an append-only `audit_events` store.
+   - Code and config remediations run inside disposable isolated Git worktrees (`sentinel_agent/remediation/worktree.py`), verified by pytest/validation before operator approval.
+   - Sentinel never auto-applies code diffs directly to production branches, never auto-merges PRs (all automated GitHub PRs are created strictly as `draft: true` on `sentinel/*` branches within `GITHUB_ALLOWED_REPOS`), and never executes shell commands or container restarts without explicit operator authorization.
+   - Production actions execute through an isolated service boundary (`remediation_executor/`), gated by single-use, short-lived, HMAC-SHA256-signed `ExecutionApprovalToken`s bound to `action_hash` + `nonce` + `expires_at`, allowlisted target namespaces (`sentinel`, `default`, `staging`) and workflows, post-action health checks with auto-halt on degradation, and append-only audit logs (`audit_events` and `execution_audit_events`).
 4. **Infrastructure & Secret Hygiene (`infra/terraform/`)**:
-   - Secrets Manager injects credentials into ECS Fargate task `secrets` blocks rather than plaintext environment variables.
-   - Least-privilege IAM roles enforce `aws:SourceAccount` and `aws:SourceArn` confused-deputy conditions.
+   - Customer-managed KMS encryption protects RDS storage, Secrets Manager secrets, S3 postmortem archives, ECR images, and CloudWatch log groups.
+   - Public ALB ingress enforces HTTPS TLS 1.3 (`ELBSecurityPolicy-TLS13-1-2-2021-06`) when `certificate_arn` is provided and never exposes database or executor ports publicly.
+   - Least-privilege IAM separates `ecs_agent_task` from `ecs_executor_task` and enforces `aws:SourceAccount` and `aws:SourceArn` confused-deputy conditions.
    - RDS PostgreSQL stays private with encrypted `gp3` storage (`publicly_accessible = false`).

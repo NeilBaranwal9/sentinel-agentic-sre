@@ -33,11 +33,11 @@ Every pull request must satisfy the full CI gate suite (`.github/workflows/ci.ym
    ```
 2. **Strict Type Checking (`mypy`)**:
    ```bash
-   mypy sentinel_agent mcp_servers services evals
+   mypy sentinel_agent remediation_executor mcp_servers services evals
    ```
 3. **Offline Automated Suite & >=85% Coverage**:
    ```bash
-   pytest tests/unit tests/contract tests/security tests/load --cov=sentinel_agent --cov=mcp_servers --cov-fail-under=85 -v
+   pytest tests/unit tests/contract tests/security tests/load --cov=sentinel_agent --cov=remediation_executor --cov=mcp_servers --cov-fail-under=85 -v
    ```
 4. **Evaluation Harness & CI Regression Gates**:
    ```bash
@@ -62,7 +62,7 @@ Every pull request must satisfy the full CI gate suite (`.github/workflows/ci.ym
 
 ## Architectural Rules
 
-- **Strict Read-Only MCP Servers:** Never add mutating, file-writing, or shell-executing tools to `mcp_servers/`. All remediation remains Human-in-the-Loop (HITL) gated in `sentinel_agent/`.
+- **Strict Read-Only MCP Servers:** Never add mutating, file-writing, or shell-executing tools to `mcp_servers/`. All patch creation runs isolated inside temporary Git worktrees (`sentinel_agent/remediation/`), and any production action runs exclusively through the separate policy-enforced `remediation_executor/` service after HITL token issuance.
 - **Docker Networking Hygiene:** Inside container configs, always reference Compose service hostnames (`http://prometheus:9090`, `http://mcp-otel:8102/mcp`), never `localhost`.
 - **Zero Test Cheating:** Do not skip, weaken, or mock out assertions to bypass failing tests. Fix the root cause.
 - **No Secrets Committed:** Never commit `.env`, API keys, `.tfstate`, or real `.tfvars` files. Use `.env.example` and `terraform.tfvars.example` with placeholders only.
