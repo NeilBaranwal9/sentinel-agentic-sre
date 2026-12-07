@@ -63,3 +63,33 @@ variable "db_deletion_protection" {
   description = "Enable RDS deletion protection (set true for production)."
   default     = false
 }
+
+variable "acm_certificate_arn" {
+  type        = string
+  description = "Optional ACM TLS certificate ARN to enable HTTPS 443 and HTTP-to-HTTPS redirect on the ALB."
+  default     = ""
+}
+
+variable "executor_dry_run" {
+  type        = bool
+  description = "Enforce dry-run mode on the Remediation Executor service unless explicitly disabled for controlled rollout."
+  default     = true
+}
+
+variable "github_allowed_repos" {
+  type        = string
+  description = "Comma-separated owner/repo allowlist for Sentinel Draft PR creation and workflow dispatch."
+  default     = ""
+}
+
+variable "dashboard_base_url" {
+  type        = string
+  description = "Public Sentinel dashboard base URL used in Slack/PagerDuty links."
+  default     = "https://sentinel.example.com"
+}
+
+variable "alarm_notification_email" {
+  type        = string
+  description = "Optional email endpoint subscribed to CloudWatch operational alarms SNS topic."
+  default     = ""
+}

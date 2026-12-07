@@ -7,3 +7,7 @@ llm_provider           = "mock_replay"
 llm_model              = "mock-sentinel-v1"
 db_instance_class      = "db.t4g.micro"
 db_deletion_protection = false
+executor_dry_run       = true
+github_allowed_repos   = ""
+acm_certificate_arn    = ""
+dashboard_base_url     = "https://sentinel.example.com"

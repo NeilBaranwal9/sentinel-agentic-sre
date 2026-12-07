@@ -72,6 +72,7 @@ jobs:
             ["mcp-otel"]="mcp_servers/otel_mcp/Dockerfile"
             ["mcp-repo"]="mcp_servers/repo_mcp/Dockerfile"
             ["sentinel-agent"]="sentinel_agent/Dockerfile"
+            ["remediation-executor"]="remediation_executor/Dockerfile"
             ["sentinel-ui"]="frontend/Dockerfile"
           )
           for svc in "${!DOCKERFILES[@]}"; do
@@ -91,4 +92,9 @@ jobs:
           terraform plan -out=tfplan
           if [ "${{ inputs.apply }}" = "true" ]; then
             terraform apply -auto-approve tfplan
+            SUBNETS=$(terraform output -json private_subnet_ids | python3 -c "import json,sys; print(','.join(json.load(sys.stdin)))")
+            SG_ID=$(terraform output -raw ecs_tasks_security_group_id)
+            CLUSTER=$(terraform output -raw ecs_cluster_name)
+            MIGRATE_TD=$(terraform output -raw db_migrate_task_definition_arn)
+            aws ecs run-task --cluster "${CLUSTER}" --task-definition "${MIGRATE_TD}" --launch-type FARGATE --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${SG_ID}],assignPublicIp=DISABLED}"
           fi

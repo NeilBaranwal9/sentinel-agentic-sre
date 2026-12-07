@@ -7,6 +7,7 @@ locals {
     "mcp-otel",
     "mcp-repo",
     "sentinel-agent",
+    "remediation-executor",
     "sentinel-ui",
   ])
 }

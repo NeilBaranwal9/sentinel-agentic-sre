@@ -26,6 +26,7 @@ resource "aws_service_discovery_service" "services" {
     "mcp-otel",
     "mcp-repo",
     "sentinel-agent",
+    "remediation-executor",
   ])
   name = each.key
 
@@ -106,14 +107,47 @@ resource "aws_lb_listener" "http" {
   port              = 80
   protocol          = "HTTP"
 
+  dynamic "default_action" {
+    for_each = var.acm_certificate_arn != "" ? [1] : []
+    content {
+      type = "redirect"
+      redirect {
+        port        = "443"
+        protocol    = "HTTPS"
+        status_code = "HTTP_301"
+      }
+    }
+  }
+
+  dynamic "default_action" {
+    for_each = var.acm_certificate_arn == "" ? [1] : []
+    content {
+      type             = "forward"
+      target_group_arn = aws_lb_target_group.ui.arn
+    }
+  }
+}
+
+resource "aws_lb_listener" "https" {
+  count             = var.acm_certificate_arn != "" ? 1 : 0
+  load_balancer_arn = aws_lb.public.arn
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  certificate_arn   = var.acm_certificate_arn
+
   default_action {
     type             = "forward"
     target_group_arn = aws_lb_target_group.ui.arn
   }
 }
 
+locals {
+  active_listener_arn = var.acm_certificate_arn != "" ? aws_lb_listener.https[0].arn : aws_lb_listener.http.arn
+}
+
 resource "aws_lb_listener_rule" "sentinel_agent_api" {
-  listener_arn = aws_lb_listener.http.arn
+  listener_arn = local.active_listener_arn
   priority     = 10
 
   action {
@@ -123,13 +157,13 @@ resource "aws_lb_listener_rule" "sentinel_agent_api" {
 
   condition {
     path_pattern {
-      values = ["/webhooks/*", "/incidents*", "/evals/*"]
+      values = ["/webhooks/*", "/incidents*", "/remediations*", "/execution*", "/postmortems*", "/integrations*", "/github/*", "/evals*"]
     }
   }
 }
 
 resource "aws_lb_listener_rule" "api_gateway" {
-  listener_arn = aws_lb_listener.http.arn
+  listener_arn = local.active_listener_arn
   priority     = 20
 
   action {
@@ -147,10 +181,11 @@ resource "aws_lb_listener_rule" "api_gateway" {
 locals {
   service_specs = {
     "inventory-service" = {
-      port = 8003
-      cpu  = 256
-      mem  = 512
-      env  = []
+      port          = 8003
+      cpu           = 256
+      mem           = 512
+      task_role_arn = aws_iam_role.ecs_task.arn
+      env           = []
       secrets = [
         {
           name      = "DATABASE_URL"
@@ -159,9 +194,10 @@ locals {
       ]
     }
     "order-service" = {
-      port = 8002
-      cpu  = 256
-      mem  = 512
+      port          = 8002
+      cpu           = 256
+      mem           = 512
+      task_role_arn = aws_iam_role.ecs_task.arn
       env = [
         { name = "INVENTORY_SERVICE_URL", value = "http://inventory-service.sentinel.local:8003" }
       ]
@@ -173,9 +209,10 @@ locals {
       ]
     }
     "api-gateway" = {
-      port = 8001
-      cpu  = 256
-      mem  = 512
+      port          = 8001
+      cpu           = 256
+      mem           = 512
+      task_role_arn = aws_iam_role.ecs_task.arn
       env = [
         { name = "ORDER_SERVICE_URL", value = "http://order-service.sentinel.local:8002" },
         { name = "INVENTORY_SERVICE_URL", value = "http://inventory-service.sentinel.local:8003" }
@@ -183,41 +220,70 @@ locals {
       secrets = []
     }
     "mcp-prometheus" = {
-      port    = 8101
-      cpu     = 256
-      mem     = 512
-      env     = [{ name = "PROMETHEUS_URL", value = "http://prometheus.sentinel.local:9090" }]
-      secrets = []
+      port          = 8101
+      cpu           = 256
+      mem           = 512
+      task_role_arn = aws_iam_role.ecs_task.arn
+      env           = [{ name = "PROMETHEUS_URL", value = "http://prometheus.sentinel.local:9090" }]
+      secrets       = []
     }
     "mcp-otel" = {
-      port    = 8102
-      cpu     = 256
-      mem     = 512
-      env     = [{ name = "JAEGER_URL", value = "http://jaeger.sentinel.local:16686" }]
-      secrets = []
+      port          = 8102
+      cpu           = 256
+      mem           = 512
+      task_role_arn = aws_iam_role.ecs_task.arn
+      env           = [{ name = "JAEGER_URL", value = "http://jaeger.sentinel.local:16686" }]
+      secrets       = []
     }
     "mcp-repo" = {
-      port    = 8103
-      cpu     = 256
-      mem     = 512
-      env     = [{ name = "REPO_ROOT", value = "/app" }]
-      secrets = []
+      port          = 8103
+      cpu           = 256
+      mem           = 512
+      task_role_arn = aws_iam_role.ecs_task.arn
+      env           = [{ name = "REPO_ROOT", value = "/app" }]
+      secrets       = []
+    }
+    "remediation-executor" = {
+      port          = 8104
+      cpu           = 256
+      mem           = 512
+      task_role_arn = aws_iam_role.ecs_executor_task.arn
+      env = [
+        { name = "EXECUTOR_DRY_RUN", value = var.executor_dry_run ? "true" : "false" },
+        { name = "GITHUB_ALLOWED_REPOS", value = var.github_allowed_repos },
+      ]
+      secrets = [
+        {
+          name      = "EXECUTOR_SHARED_SECRET"
+          valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:EXECUTOR_SHARED_SECRET::"
+        }
+      ]
     }
     "sentinel-agent" = {
-      port = 8000
-      cpu  = 512
-      mem  = 1024
+      port          = 8000
+      cpu           = 512
+      mem           = 1024
+      task_role_arn = aws_iam_role.ecs_agent_task.arn
       env = [
         { name = "LLM_PROVIDER", value = var.llm_provider },
         { name = "LLM_MODEL", value = var.llm_model },
         { name = "MCP_PROMETHEUS_URL", value = "http://mcp-prometheus.sentinel.local:8101/mcp" },
         { name = "MCP_OTEL_URL", value = "http://mcp-otel.sentinel.local:8102/mcp" },
         { name = "MCP_REPO_URL", value = "http://mcp-repo.sentinel.local:8103/mcp" },
+        { name = "EXECUTOR_URL", value = "http://remediation-executor.sentinel.local:8104" },
+        { name = "EXECUTOR_DRY_RUN", value = var.executor_dry_run ? "true" : "false" },
+        { name = "GITHUB_ALLOWED_REPOS", value = var.github_allowed_repos },
+        { name = "DASHBOARD_BASE_URL", value = var.dashboard_base_url },
+        { name = "POSTMORTEM_S3_BUCKET", value = aws_s3_bucket.postmortems.bucket },
       ]
       secrets = [
         {
           name      = "SENTINEL_DATABASE_URL"
           valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:DATABASE_URL::"
+        },
+        {
+          name      = "EXECUTOR_SHARED_SECRET"
+          valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:EXECUTOR_SHARED_SECRET::"
         },
         {
           name      = "OPENAI_API_KEY"
@@ -231,14 +297,35 @@ locals {
           name      = "GEMINI_API_KEY"
           valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GEMINI_API_KEY::"
         },
+        {
+          name      = "GITHUB_TOKEN"
+          valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GITHUB_TOKEN::"
+        },
+        {
+          name      = "SLACK_WEBHOOK_URL"
+          valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:SLACK_WEBHOOK_URL::"
+        },
+        {
+          name      = "SLACK_SIGNING_SECRET"
+          valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:SLACK_SIGNING_SECRET::"
+        },
+        {
+          name      = "PAGERDUTY_ROUTING_KEY"
+          valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:PAGERDUTY_ROUTING_KEY::"
+        },
+        {
+          name      = "PAGERDUTY_WEBHOOK_SECRET"
+          valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:PAGERDUTY_WEBHOOK_SECRET::"
+        },
       ]
     }
     "sentinel-ui" = {
-      port    = 3000
-      cpu     = 256
-      mem     = 512
-      env     = []
-      secrets = []
+      port          = 3000
+      cpu           = 256
+      mem           = 512
+      task_role_arn = aws_iam_role.ecs_task.arn
+      env           = []
+      secrets       = []
     }
   }
 }
@@ -251,7 +338,7 @@ resource "aws_ecs_task_definition" "services" {
   cpu                      = each.value.cpu
   memory                   = each.value.mem
   execution_role_arn       = aws_iam_role.ecs_execution.arn
-  task_role_arn            = aws_iam_role.ecs_task.arn
+  task_role_arn            = each.value.task_role_arn
 
   container_definitions = jsonencode([
     {
@@ -265,6 +352,13 @@ resource "aws_ecs_task_definition" "services" {
           protocol      = "tcp"
         }
       ]
+      healthCheck = {
+        command     = ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:${each.value.port}/health', timeout=3)\" || exit 1"]
+        interval    = 15
+        timeout     = 5
+        retries     = 3
+        startPeriod = 15
+      }
       environment = each.value.env
       secrets     = each.value.secrets
       logConfiguration = {
@@ -279,6 +373,39 @@ resource "aws_ecs_task_definition" "services" {
   ])
 }
 
+resource "aws_ecs_task_definition" "db_migrate" {
+  family                   = "${local.name_prefix}-db-migrate"
+  requires_compatibilities = ["FARGATE"]
+  network_mode             = "awsvpc"
+  cpu                      = 256
+  memory                   = 512
+  execution_role_arn       = aws_iam_role.ecs_execution.arn
+  task_role_arn            = aws_iam_role.ecs_task.arn
+
+  container_definitions = jsonencode([
+    {
+      name      = "db-migrate"
+      image     = "${aws_ecr_repository.services["sentinel-agent"].repository_url}:${var.image_tag}"
+      essential = true
+      command   = ["python", "-m", "sentinel_agent.migrations"]
+      secrets = [
+        {
+          name      = "SENTINEL_DATABASE_URL"
+          valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:DATABASE_URL::"
+        }
+      ]
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          "awslogs-group"         = aws_cloudwatch_log_group.ecs.name
+          "awslogs-region"        = var.aws_region
+          "awslogs-stream-prefix" = "db-migrate"
+        }
+      }
+    }
+  ])
+}
+
 resource "aws_ecs_service" "services" {
   for_each        = local.service_specs
   name            = "${local.name_prefix}-${each.key}"
@@ -286,6 +413,11 @@ resource "aws_ecs_service" "services" {
   task_definition = aws_ecs_task_definition.services[each.key].arn
   desired_count   = 1
   launch_type     = "FARGATE"
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
 
   network_configuration {
     subnets          = aws_subnet.private[*].id

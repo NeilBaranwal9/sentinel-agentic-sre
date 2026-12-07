@@ -8,15 +8,16 @@ This directory contains production-aligned Terraform IaC to deploy **Sentinel** 
 
 - **VPC & Segmentation (`network.tf`)**: 2-AZ VPC (`10.42.0.0/16`) with public subnets for the Application Load Balancer (`sentinel-*-alb`) and private subnets for ECS Fargate tasks and RDS PostgreSQL (`sentinel-*-pg`).
 - **Least-Privilege Security Groups (`network.tf`)**:
-  - `alb_sg`: HTTP ingress on port 80 from `allowed_ingress_cidrs`, egress restricted to VPC CIDR.
-  - `ecs_tasks_sg`: Ingress from `alb_sg` on ports `3000-8001` plus internal service mesh traffic.
+  - `alb_sg`: HTTP (80, redirects to HTTPS when ACM cert configured) and HTTPS TLS 1.3 (443) ingress from `allowed_ingress_cidrs`, egress restricted to VPC CIDR.
+  - `ecs_tasks_sg`: Ingress from `alb_sg` on ports `3000-8001` plus internal service mesh traffic (`remediation-executor` port `8104` has zero ALB exposure).
   - `rds_sg`: PostgreSQL port `5432` reachable strictly from `ecs_tasks_sg` (`publicly_accessible = false`).
-- **Immutable Container Registry (`ecr.tf`)**: Private ECR repositories per Sentinel service configured with `IMMUTABLE` image tags, `scan_on_push = true`, AES-256 encryption, and automated lifecycle cleanup (expires untagged images after 7 days; keeps last 10 tagged builds).
-- **Secrets & Data Protection (`secrets.tf`)**: Encrypted RDS PostgreSQL 16 (`gp3`, `storage_encrypted = true`) plus AWS Secrets Manager (`runtime-secrets`) injecting `DATABASE_URL`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY` at ECS container startup via `secrets` ARN references instead of plaintext env vars.
+- **Immutable Container Registry (`ecr.tf`)**: Private ECR repositories per Sentinel service (including `remediation-executor`) configured with `IMMUTABLE` image tags, `scan_on_push = true`, AES-256 encryption, and automated lifecycle cleanup (expires untagged images after 7 days; keeps last 10 tagged builds).
+- **Secrets, KMS Encryption, Storage & Backups (`secrets.tf`, `storage.tf`, `monitoring.tf`)**: Customer-managed rotating KMS key (`aws_kms_key.sentinel`) encrypting RDS PostgreSQL 16 (7–14d backup retention, final snapshot in prod), Secrets Manager (`DATABASE_URL`, `EXECUTOR_SHARED_SECRET`, LLM keys, GitHub/Slack/PagerDuty creds), CloudWatch Logs, SNS alarms topic, and the private versioned S3 Postmortem bucket (public access blocked + TLS-only policy).
 - **IAM Least Privilege (`iam.tf`)**:
-  - **Execution Role (`ecs-execution-role`)**: Confused-deputy trust conditions (`aws:SourceAccount`, `aws:SourceArn`), scoped ECR pull actions on Sentinel repositories, scoped CloudWatch Logs stream writes, and `secretsmanager:GetSecretValue` scoped strictly to the single runtime secret ARN.
-  - **Task Role (`ecs-task-role`)**: Confused-deputy conditions, scoped solely to custom CloudWatch `Sentinel/Observability` metrics.
-- **Observability Hygiene (`iam.tf`, `ecs.tf`)**: ECS Cluster Container Insights enabled and CloudWatch Log Group configured with 14-day log retention to avoid unbounded log storage charges.
+  - **Execution Role (`ecs-execution-role`)**: Confused-deputy trust conditions (`aws:SourceAccount`, `aws:SourceArn`), scoped ECR pulls, CloudWatch Logs stream writes, `secretsmanager:GetSecretValue`, and `kms:Decrypt` strictly scoped to Sentinel resources.
+  - **Agent Role (`ecs-agent-task-role`)**: Scoped solely to CloudWatch `Sentinel/Observability` metrics and `s3:PutObject`/`s3:GetObject` under `postmortems/*`.
+  - **Executor Role (`ecs-executor-task-role`)**: Separate write-capable role scoped strictly to Sentinel ECS service `Describe*` and `UpdateService` on target services (`api-gateway`, `order-service`, `inventory-service`).
+- **Database Migrations & Health Checks (`ecs.tf`)**: Every Fargate task runs an explicit HTTP `/health` check with ECS deployment circuit-breaker rollback; `db-migrate` runs `python -m sentinel_agent.migrations` idempotently prior to rollout.
 
 ## Validate Locally (No AWS Account Changes)
 
@@ -44,9 +45,9 @@ docker run --rm -v "$(pwd)/infra/terraform:/tf" -w /tf hashicorp/terraform:1.9.8
 | Application Load Balancer | ~$18-22 / mo | LCU baseline + hourly charge |
 | NAT Gateway (1 AZ, toggleable) | ~$33 / mo | Disable via `enable_nat_gateway = false` if not needed |
 | RDS `db.t4g.micro` (20 GB gp3) | ~$13-16 / mo | Eligible under 12-mo Free Tier if applicable |
-| ECS Fargate (8 lightweight tasks) | ~$35-55 / mo | Scale down to `desired_count = 0` when idle |
-| CloudWatch Logs (14d retention) + ECR | ~$2-5 / mo | Lifecycle pruning + 14-day cap |
-| **Total Full Fargate Stack** | **~$100-130 / mo** | Scale tasks to 0 when idle to cut compute to ~$0 |
+| ECS Fargate (9 lightweight tasks incl. `remediation-executor`) | ~$40-62 / mo | Scale down to `desired_count = 0` when idle |
+| KMS CMK + S3 Postmortems + CloudWatch + ECR | ~$4-8 / mo | Key rotation + lifecycle pruning + 14-day cap |
+| **Total Full Fargate Stack** | **~$108-140 / mo** | Scale tasks to 0 when idle to cut compute to ~$0 |
 
 ### Option B: Low-Cost Single-EC2 Sandbox (~$15-25 / mo)
 
