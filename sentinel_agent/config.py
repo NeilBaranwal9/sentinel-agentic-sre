@@ -23,8 +23,11 @@ class Settings(BaseSettings):
     )
 
     # LLM configuration
-    llm_provider: Literal["mock_replay", "openai", "anthropic", "gemini"] = "mock_replay"
+    llm_provider: Literal["mock_replay", "ollama", "openai", "anthropic", "gemini"] = "mock_replay"
     llm_model: str = "mock-sentinel-v1"
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_timeout_seconds: float = Field(default=240.0, ge=5.0, le=900.0)
+    ollama_num_ctx: int = Field(default=8192, ge=2048, le=32768)
     openai_api_key: str = ""
     anthropic_api_key: str = ""
     gemini_api_key: str = ""
@@ -40,7 +43,7 @@ class Settings(BaseSettings):
 
     # Operational guardrails
     agent_max_tool_calls: int = Field(default=10, ge=1, le=25)
-    agent_timeout_seconds: float = Field(default=45.0, ge=1.0, le=300.0)
+    agent_timeout_seconds: float = Field(default=120.0, ge=1.0, le=900.0)
     dedup_cooldown_seconds: int = Field(default=60, ge=0, le=3600)
     mcp_tool_timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
 

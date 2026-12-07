@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import tempfile
 import time
 from collections.abc import Sequence
@@ -392,6 +393,10 @@ async def run_in_process_evals(
                         sentinel_settings = Settings(
                             llm_provider=llm_provider,  # type: ignore[arg-type]
                             llm_model=llm_model,
+                            ollama_base_url=os.environ.get(
+                                "OLLAMA_BASE_URL", "http://localhost:11434"
+                            ),
+                            agent_timeout_seconds=(180.0 if llm_provider == "ollama" else 60.0),
                             sentinel_db_path=str(tmp_dir / f"eval_{idx}.db"),
                             dedup_cooldown_seconds=0,
                         )
@@ -430,7 +435,9 @@ async def run_in_process_evals(
                                 inc_id = fire.json()["incident_id"]
 
                                 final_rec: IncidentRecord | None = None
-                                for _ in range(100):
+                                poll_sleep = 0.25 if llm_provider == "ollama" else 0.05
+                                poll_max = 480 if llm_provider == "ollama" else 100
+                                for _ in range(poll_max):
                                     detail = (await api.get(f"/incidents/{inc_id}")).json()
                                     rec = IncidentRecord.model_validate(detail["incident"])
                                     if rec.status in (
@@ -440,7 +447,7 @@ async def run_in_process_evals(
                                     ):
                                         final_rec = rec
                                         break
-                                    await asyncio.sleep(0.05)
+                                    await asyncio.sleep(poll_sleep)
 
                                 assert final_rec is not None, (
                                     f"Eval scenario {scenario.scenario_id} timed out"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -33,12 +34,22 @@ def _build_jaeger_urls(base_url: str, trace_ids: list[str]) -> dict[str, str]:
     return {tid: f"{clean_base}/trace/{tid}" for tid in trace_ids if tid}
 
 
+def _configure_logging() -> None:
+    sentinel_logger = logging.getLogger("sentinel")
+    sentinel_logger.setLevel(logging.INFO)
+    if not sentinel_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s [%(name)s] %(message)s"))
+        sentinel_logger.addHandler(handler)
+
+
 def create_app(
     settings: Settings | None = None,
     provider: LLMProvider | None = None,
     mcp_factory: MCPManagerFactory | None = None,
 ) -> FastAPI:
     """Create configured Sentinel Agent FastAPI application."""
+    _configure_logging()
     cfg = settings or Settings()
     store = IncidentStore(cfg.effective_database_url)
     broker = EventBroker()

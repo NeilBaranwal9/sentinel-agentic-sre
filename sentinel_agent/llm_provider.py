@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -12,6 +14,8 @@ from sentinel_agent.config import Settings
 from sentinel_agent.cost import estimate_tokens
 from sentinel_agent.mcp_client import MCPToolSpec
 from sentinel_agent.schemas import RootCauseCategory, SeverityLevel
+
+logger = logging.getLogger("sentinel.llm")
 
 
 @dataclass
@@ -852,18 +856,149 @@ class MockReplayProvider:
         )
 
 
-def _to_openai_tools(tools: list[MCPToolSpec]) -> list[dict[str, Any]]:
+def _to_openai_tools(tools: list[MCPToolSpec], max_desc_len: int = 1000) -> list[dict[str, Any]]:
     return [
         {
             "type": "function",
             "function": {
                 "name": t.name,
-                "description": t.description[:1000],
+                "description": t.description[:max_desc_len],
                 "parameters": t.input_schema or {"type": "object", "properties": {}},
             },
         }
         for t in tools
     ]
+
+
+def _coerce_tool_args_dict(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return dict(raw_args)
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            loaded = json.loads(raw_args)
+            return dict(loaded) if isinstance(loaded, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _to_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    formatted: list[dict[str, Any]] = []
+    for m in messages:
+        role = str(m.get("role", "user"))
+        if role == "assistant" and isinstance(m.get("tool_calls"), list):
+            tool_calls_out = []
+            for idx, tc in enumerate(m["tool_calls"], start=1):
+                fn = tc.get("function", {})
+                args_val = fn.get("arguments", {})
+                args_str = args_val if isinstance(args_val, str) else json.dumps(args_val)
+                tool_calls_out.append(
+                    {
+                        "id": str(tc.get("id") or f"call_{idx}"),
+                        "type": "function",
+                        "function": {"name": str(fn.get("name") or ""), "arguments": args_str},
+                    }
+                )
+            formatted.append(
+                {
+                    "role": "assistant",
+                    "content": str(m.get("content") or "") or None,
+                    "tool_calls": tool_calls_out,
+                }
+            )
+        elif role == "tool":
+            formatted.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": str(m.get("tool_call_id") or "call_1"),
+                    "content": str(m.get("content", "")),
+                }
+            )
+        else:
+            formatted.append({"role": role, "content": str(m.get("content", ""))})
+    return formatted
+
+
+def _to_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        role = str(m.get("role", "user"))
+        if role == "system":
+            continue
+        if role == "assistant" and isinstance(m.get("tool_calls"), list):
+            blocks: list[dict[str, Any]] = []
+            text_part = str(m.get("content") or "").strip()
+            if text_part:
+                blocks.append({"type": "text", "text": text_part})
+            for idx, tc in enumerate(m["tool_calls"], start=1):
+                fn = tc.get("function", {})
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": str(tc.get("id") or f"call_{idx}"),
+                        "name": str(fn.get("name") or ""),
+                        "input": _coerce_tool_args_dict(fn.get("arguments")),
+                    }
+                )
+            if blocks:
+                out.append({"role": "assistant", "content": blocks})
+        elif role == "tool":
+            result_block = {
+                "type": "tool_result",
+                "tool_use_id": str(m.get("tool_call_id") or "call_1"),
+                "content": str(m.get("content", "")),
+            }
+            if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
+                out[-1]["content"].append(result_block)
+            else:
+                out.append({"role": "user", "content": [result_block]})
+        else:
+            out.append(
+                {
+                    "role": "assistant" if role == "assistant" else "user",
+                    "content": str(m.get("content", "")),
+                }
+            )
+    return out
+
+
+def _to_gemini_contents(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    contents: list[dict[str, Any]] = []
+    for m in messages:
+        role = str(m.get("role", "user"))
+        if role == "system":
+            continue
+        if role == "assistant" and isinstance(m.get("tool_calls"), list):
+            parts: list[dict[str, Any]] = [
+                {
+                    "functionCall": {
+                        "name": str(tc.get("function", {}).get("name") or ""),
+                        "args": _coerce_tool_args_dict(tc.get("function", {}).get("arguments")),
+                    }
+                }
+                for tc in m["tool_calls"]
+            ]
+            if parts:
+                contents.append({"role": "model", "parts": parts})
+        elif role == "tool":
+            part = {
+                "functionResponse": {
+                    "name": str(m.get("tool_name") or "mcp_tool"),
+                    "response": {"content": str(m.get("content", ""))},
+                }
+            }
+            if contents and contents[-1]["role"] == "user":
+                contents[-1]["parts"].append(part)
+            else:
+                contents.append({"role": "user", "parts": [part]})
+        else:
+            contents.append(
+                {
+                    "role": "model" if role == "assistant" else "user",
+                    "parts": [{"text": str(m.get("content", ""))}],
+                }
+            )
+    return contents
 
 
 class OpenAIProvider:
@@ -883,7 +1018,7 @@ class OpenAIProvider:
             raise RuntimeError("OPENAI_API_KEY is not configured.")
         payload: dict[str, Any] = {
             "model": self._model,
-            "messages": messages,
+            "messages": _to_openai_messages(messages),
             "temperature": 0.1,
         }
         if tools and context.tool_calls_used < context.max_tool_calls:
@@ -945,14 +1080,7 @@ class AnthropicProvider:
         if not self._api_key:
             raise RuntimeError("ANTHROPIC_API_KEY is not configured.")
         system_msgs = [m["content"] for m in messages if m.get("role") == "system"]
-        user_msgs = [
-            {
-                "role": "user" if m.get("role") != "assistant" else "assistant",
-                "content": str(m["content"]),
-            }
-            for m in messages
-            if m.get("role") != "system"
-        ]
+        user_msgs = _to_anthropic_messages(messages)
         payload: dict[str, Any] = {
             "model": self._model,
             "max_tokens": 2048,
@@ -1027,14 +1155,7 @@ class GeminiProvider:
         if not self._api_key:
             raise RuntimeError("GEMINI_API_KEY is not configured.")
         system_msgs = [str(m["content"]) for m in messages if m.get("role") == "system"]
-        contents = [
-            {
-                "role": "model" if m.get("role") == "assistant" else "user",
-                "parts": [{"text": str(m.get("content", ""))}],
-            }
-            for m in messages
-            if m.get("role") != "system"
-        ]
+        contents = _to_gemini_contents(messages)
         payload: dict[str, Any] = {
             "contents": contents,
             "generationConfig": {"temperature": 0.1},
@@ -1093,11 +1214,381 @@ class GeminiProvider:
         )
 
 
+_VALID_CATEGORIES: set[str] = {
+    "db_pool_exhaustion",
+    "downstream_latency_spike",
+    "bad_config_env",
+    "memory_leak_pressure",
+    "n_plus_one_query",
+    "false_positive_traffic_burst",
+    "unknown",
+}
+_VALID_SEVERITIES: set[str] = {"critical", "high", "warning", "info"}
+_VALID_ACTIONS: set[str] = {"apply_patch", "rollback_config", "scale_or_tune", "no_action_needed"}
+_VALID_EVIDENCE_KINDS: set[str] = {"metric", "trace", "code", "runbook", "commit", "alert"}
+
+
+def _normalize_report_payload(raw: dict[str, Any], context: TriageContext) -> dict[str, Any]:
+    """Normalize local/cloud LLM JSON output cleanly into strict IncidentReport shape."""
+    data = dict(raw)
+    data["incident_id"] = str(data.get("incident_id") or context.incident_id)
+
+    raw_cat = str(data.get("root_cause_category") or "unknown").strip().lower()
+    if raw_cat not in _VALID_CATEGORIES:
+        if "pool" in raw_cat or "db" in raw_cat:
+            raw_cat = "db_pool_exhaustion"
+        elif "latency" in raw_cat or "timeout" in raw_cat or "slow" in raw_cat:
+            raw_cat = "downstream_latency_spike"
+        elif "config" in raw_cat or "tax" in raw_cat or "pricing" in raw_cat:
+            raw_cat = "bad_config_env"
+        elif "memory" in raw_cat or "leak" in raw_cat or "oom" in raw_cat:
+            raw_cat = "memory_leak_pressure"
+        elif "n+1" in raw_cat or "n_plus_one" in raw_cat or "query" in raw_cat:
+            raw_cat = "n_plus_one_query"
+        elif "false" in raw_cat or "traffic" in raw_cat or "load" in raw_cat or "burst" in raw_cat:
+            raw_cat = "false_positive_traffic_burst"
+        else:
+            raw_cat = "unknown"
+    data["root_cause_category"] = raw_cat
+
+    raw_sev = str(data.get("severity") or "warning").strip().lower()
+    if raw_sev == "medium":
+        raw_sev = "warning"
+    elif raw_sev == "low":
+        raw_sev = "info"
+    elif raw_sev not in _VALID_SEVERITIES:
+        raw_sev = "warning"
+    data["severity"] = raw_sev
+
+    is_fp = data.get("is_false_positive")
+    if isinstance(is_fp, str):
+        data["is_false_positive"] = is_fp.strip().lower() in {"true", "1", "yes"}
+    else:
+        data["is_false_positive"] = (
+            bool(is_fp) if is_fp is not None else (raw_cat == "false_positive_traffic_burst")
+        )
+
+    data["affected_service"] = str(data.get("affected_service") or context.service)
+    data["title"] = str(data.get("title") or f"{raw_cat} on {data['affected_service']}")
+    data["summary"] = str(data.get("summary") or data["title"])
+    data["root_cause_explanation"] = str(data.get("root_cause_explanation") or data["summary"])
+
+    try:
+        conf = float(data.get("confidence", 0.75))
+    except (TypeError, ValueError):
+        conf = 0.75
+    data["confidence"] = round(max(0.0, min(1.0, conf)), 4)
+
+    for list_key in ("cited_trace_ids", "cited_files"):
+        val = data.get(list_key)
+        if isinstance(val, str):
+            data[list_key] = [v.strip() for v in val.split(",") if v.strip()]
+        elif isinstance(val, list):
+            data[list_key] = [str(v).strip() for v in val if str(v).strip()]
+        else:
+            data[list_key] = []
+
+    data["runbook_used"] = str(data.get("runbook_used") or "")
+
+    raw_evidence = data.get("evidence")
+    norm_evidence: list[dict[str, str]] = []
+    if isinstance(raw_evidence, list):
+        for item in raw_evidence:
+            if isinstance(item, dict):
+                kind = str(item.get("kind") or "alert").lower()
+                if kind not in _VALID_EVIDENCE_KINDS:
+                    kind = "alert"
+                norm_evidence.append(
+                    {
+                        "kind": kind,
+                        "source": str(item.get("source") or "sentinel"),
+                        "reference": str(item.get("reference") or context.alert_name),
+                        "summary": str(item.get("summary") or "Observed evidence"),
+                    }
+                )
+            elif isinstance(item, str) and item.strip():
+                norm_evidence.append(
+                    {
+                        "kind": "alert",
+                        "source": "sentinel",
+                        "reference": context.alert_name,
+                        "summary": item.strip()[:300],
+                    }
+                )
+    data["evidence"] = norm_evidence
+
+    data["remediation_summary"] = str(
+        data.get("remediation_summary") or "Review grounded evidence and remediate target service."
+    )
+    data["remediation_diff"] = str(
+        data.get("remediation_diff") or "# Review service configuration and source code."
+    )
+
+    raw_action = str(data.get("recommended_action") or "").strip().lower()
+    if raw_action not in _VALID_ACTIONS:
+        if raw_cat == "false_positive_traffic_burst":
+            raw_action = "no_action_needed"
+        elif raw_cat == "bad_config_env":
+            raw_action = "rollback_config"
+        elif raw_cat == "unknown":
+            raw_action = "scale_or_tune"
+        else:
+            raw_action = "apply_patch"
+    data["recommended_action"] = raw_action
+    return data
+
+
+class OllamaProvider:
+    """Zero-cost local Ollama /api/chat provider supporting Qwen 2.5 tool calling."""
+
+    def __init__(
+        self,
+        base_url: str = "http://localhost:11434",
+        model: str = "qwen2.5:7b",
+        timeout_seconds: float = 240.0,
+        num_ctx: int = 8192,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._model = model
+        self._timeout = timeout_seconds
+        self._num_ctx = num_ctx
+        self._injected_client = client
+
+    async def _post_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        endpoint = f"{self._base_url}/api/chat"
+        started = time.perf_counter()
+        try:
+            if self._injected_client is not None:
+                resp = await self._injected_client.post(endpoint, json=payload)
+            else:
+                http_timeout = httpx.Timeout(self._timeout, connect=10.0)
+                async with httpx.AsyncClient(timeout=http_timeout) as client:
+                    resp = await client.post(endpoint, json=payload)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(
+                f"Failed connecting to Ollama at {self._base_url} ({type(exc).__name__}: {exc}). "
+                "Ensure Ollama is running locally (e.g. 'ollama serve') and reachable."
+            ) from exc
+
+        if resp.status_code == 404:
+            raise RuntimeError(
+                f"Ollama model '{self._model}' not found at {self._base_url}. "
+                f"Run 'ollama pull {self._model}' to download it."
+            )
+        resp.raise_for_status()
+        data: dict[str, Any] = resp.json()
+        elapsed = time.perf_counter() - started
+        msg = data.get("message", {})
+        logger.info(
+            "Ollama /api/chat model=%s elapsed=%.2fs prompt_tokens=%s completion_tokens=%s "
+            "tool_calls=%d",
+            self._model,
+            elapsed,
+            data.get("prompt_eval_count", 0),
+            data.get("eval_count", 0),
+            len(msg.get("tool_calls") or []),
+        )
+        return data
+
+    def _build_ollama_messages(
+        self, messages: list[dict[str, Any]], force_json: bool
+    ) -> list[dict[str, Any]]:
+        formatted: list[dict[str, Any]] = []
+        for m in messages:
+            role = str(m.get("role", "user"))
+            entry: dict[str, Any] = {
+                "role": role,
+                "content": str(m.get("content", "")),
+            }
+            if role == "assistant" and isinstance(m.get("tool_calls"), list):
+                norm_calls: list[dict[str, Any]] = []
+                for idx, tc in enumerate(m["tool_calls"]):
+                    fn = tc.get("function", {})
+                    norm_calls.append(
+                        {
+                            "type": "function",
+                            "function": {
+                                "index": idx,
+                                "name": str(fn.get("name") or ""),
+                                "arguments": _coerce_tool_args_dict(fn.get("arguments")),
+                            },
+                        }
+                    )
+                if norm_calls:
+                    entry["tool_calls"] = norm_calls
+            elif role == "tool" and m.get("tool_name"):
+                entry["tool_name"] = str(m["tool_name"])
+            formatted.append(entry)
+        if force_json:
+            formatted.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Stop calling tools and return ONLY the valid JSON object matching "
+                        "the IncidentReport schema based strictly on tool outputs received."
+                    ),
+                }
+            )
+        return formatted
+
+    @staticmethod
+    def _parse_tool_calls(
+        raw_calls: list[dict[str, Any]], context: TriageContext
+    ) -> list[LLMToolCall]:
+        seen = {
+            (obs.tool_name, json.dumps(obs.arguments, sort_keys=True))
+            for obs in context.observations
+        }
+        calls: list[LLMToolCall] = []
+        for idx, tc in enumerate(raw_calls, start=1):
+            fn = tc.get("function", {})
+            name = str(fn.get("name") or "")
+            args = _coerce_tool_args_dict(fn.get("arguments", {}))
+            if not name:
+                continue
+            key = (name, json.dumps(args, sort_keys=True))
+            if key in seen:
+                continue
+            seen.add(key)
+            calls.append(
+                LLMToolCall(
+                    call_id=str(tc.get("id") or f"ollama_{context.tool_calls_used}_{idx}"),
+                    name=name,
+                    arguments=args,
+                )
+            )
+        return calls
+
+    @staticmethod
+    def _looks_like_incident_report(parsed: dict[str, Any]) -> bool:
+        if "root_cause_category" in parsed:
+            return True
+        return ("summary" in parsed and "remediation_summary" in parsed) or (
+            "root_cause_summary" in parsed and "remediation_steps" in parsed
+        )
+
+    def _extract_prose_tool_calls(
+        self,
+        content: str,
+        parsed: dict[str, Any],
+        available_names: set[str],
+        context: TriageContext,
+    ) -> list[LLMToolCall]:
+        if isinstance(parsed.get("name"), str) and parsed["name"] in available_names:
+            raw_args = parsed.get("arguments", parsed.get("parameters", {}))
+            return self._parse_tool_calls(
+                [{"function": {"name": parsed["name"], "arguments": raw_args}}],
+                context,
+            )
+        for name in sorted(available_names, key=len, reverse=True):
+            if re.search(rf"(?<![a-zA-Z0-9_]){re.escape(name)}(?![a-zA-Z0-9_])", content):
+                return self._parse_tool_calls(
+                    [{"function": {"name": name, "arguments": parsed}}],
+                    context,
+                )
+        return []
+
+    async def step(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[MCPToolSpec],
+        context: TriageContext,
+    ) -> LLMTurnResult:
+        allow_tools = bool(tools) and (context.tool_calls_used < context.max_tool_calls)
+        options = {"temperature": 0.1, "num_ctx": self._num_ctx, "num_predict": 1200}
+        payload: dict[str, Any] = {
+            "model": self._model,
+            "messages": self._build_ollama_messages(messages, force_json=not allow_tools),
+            "stream": False,
+            "keep_alive": "15m",
+            "options": options,
+        }
+        if allow_tools:
+            payload["tools"] = _to_openai_tools(tools, max_desc_len=240)
+        else:
+            payload["format"] = "json"
+
+        data = await self._post_chat(payload)
+        p_tok = int(data.get("prompt_eval_count", 0))
+        c_tok = int(data.get("eval_count", 0))
+        msg = data.get("message", {})
+
+        raw_calls = msg.get("tool_calls") or []
+        if allow_tools and raw_calls:
+            deduped = self._parse_tool_calls(raw_calls, context)
+            if deduped:
+                return LLMTurnResult(
+                    tool_calls=deduped,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    reasoning_note=f"Ollama ({self._model}) requested MCP tool calls.",
+                )
+
+        content = str(msg.get("content") or "")
+        available_names = {t.name for t in tools}
+        try:
+            parsed = _extract_json_block(content)
+            if not allow_tools or self._looks_like_incident_report(parsed):
+                return LLMTurnResult(
+                    final_report=_normalize_report_payload(parsed, context),
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    reasoning_note=f"Ollama ({self._model}) emitted IncidentReport.",
+                )
+            fallback_calls = self._extract_prose_tool_calls(
+                content, parsed, available_names, context
+            )
+            if fallback_calls:
+                return LLMTurnResult(
+                    tool_calls=fallback_calls,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    reasoning_note=f"Ollama ({self._model}) requested tool via JSON content.",
+                )
+        except (ValueError, json.JSONDecodeError):
+            pass
+
+        if allow_tools:
+            # Re-prompt once with format=json when model returned prose or partial JSON
+            synth_payload: dict[str, Any] = {
+                "model": self._model,
+                "messages": self._build_ollama_messages(messages, force_json=True),
+                "stream": False,
+                "format": "json",
+                "keep_alive": "15m",
+                "options": options,
+            }
+            synth_data = await self._post_chat(synth_payload)
+            p_tok += int(synth_data.get("prompt_eval_count", 0))
+            c_tok += int(synth_data.get("eval_count", 0))
+            synth_content = str(synth_data.get("message", {}).get("content") or "{}")
+            return LLMTurnResult(
+                final_report=_normalize_report_payload(_extract_json_block(synth_content), context),
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                reasoning_note=f"Ollama ({self._model}) synthesized JSON report.",
+            )
+
+        raise ValueError(f"Ollama ({self._model}) failed to emit valid IncidentReport JSON.")
+
+
 def build_llm_provider(settings: Settings) -> LLMProvider:
     """Instantiate configured LLMProvider adapter."""
     provider = settings.llm_provider
     if provider == "mock_replay":
         return MockReplayProvider(model=settings.llm_model)
+    if provider == "ollama":
+        return OllamaProvider(
+            base_url=(
+                settings.ollama_base_url
+                or os.environ.get("OLLAMA_BASE_URL")
+                or "http://localhost:11434"
+            ),
+            model=settings.llm_model or "qwen2.5:7b",
+            timeout_seconds=settings.ollama_timeout_seconds,
+            num_ctx=settings.ollama_num_ctx,
+        )
     if provider == "openai":
         return OpenAIProvider(
             api_key=settings.openai_api_key or os.environ.get("OPENAI_API_KEY", ""),

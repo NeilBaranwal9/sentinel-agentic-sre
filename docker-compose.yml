@@ -245,6 +245,9 @@ services:
     environment:
       LLM_PROVIDER: ${LLM_PROVIDER:-mock_replay}
       LLM_MODEL: ${LLM_MODEL:-mock-sentinel-v1}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-300.0}
+      OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-8192}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
@@ -253,11 +256,13 @@ services:
       MCP_OTEL_URL: http://mcp-otel:8102/mcp
       MCP_REPO_URL: http://mcp-repo:8103/mcp
       AGENT_MAX_TOOL_CALLS: ${AGENT_MAX_TOOL_CALLS:-10}
-      AGENT_TIMEOUT_SECONDS: ${AGENT_TIMEOUT_SECONDS:-45}
+      AGENT_TIMEOUT_SECONDS: ${AGENT_TIMEOUT_SECONDS:-360}
       DEDUP_COOLDOWN_SECONDS: ${DEDUP_COOLDOWN_SECONDS:-60}
       MCP_TOOL_TIMEOUT_SECONDS: ${MCP_UPSTREAM_TIMEOUT_SECONDS:-10.0}
       JAEGER_UI_BASE_URL: http://localhost:16686
       EVAL_REPORT_PATH: /app/evals/results/latest_report.json
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./evals/results:/app/evals/results:ro
     ports:

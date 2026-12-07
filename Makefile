@@ -1,4 +1,4 @@
-.PHONY: setup lint typecheck test test-e2e eval check-gates frontend-test build up down tf-validate
+.PHONY: setup lint typecheck test test-e2e test-ollama eval check-gates frontend-test build up down tf-validate
 
 PYTHON := .venv/bin/python
 RUFF := .venv/bin/ruff
@@ -35,7 +35,10 @@ down:
 
 test-e2e:
 	docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build --wait
-	$(PYTEST) tests/integration tests/e2e -v
+	$(PYTEST) tests/integration tests/e2e --ignore=tests/e2e/test_ollama_live.py -v
+
+test-ollama:
+	$(PYTEST) tests/e2e/test_ollama_live.py -v
 
 tf-validate:
 	docker run --rm -v "$(CURDIR)/infra/terraform:/tf" -w /tf hashicorp/terraform:1.9.8 init -backend=false

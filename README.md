@@ -70,7 +70,7 @@ flowchart LR
 - **Live Chaos-Engineered Target Stack**: Three instrumented FastAPI microservices propagating W3C `traceparent` context headers across PostgreSQL-backed checkouts and inventory reservations.
 - **Strictly Read-Only Custom MCP Servers**: Built on the official Python `mcp` SDK (`Streamable HTTP`), separating metrics inspection (`mcp-prometheus`), distributed trace analysis (`mcp-otel`), and repository/runbook reads (`mcp-repo`).
 - **Storm Deduplication & Bounded ReAct Triage**: Coalesces alert storms by fingerprint cooldown (`DEDUP_COOLDOWN_SECONDS`), caps reasoning depth (`AGENT_MAX_TOOL_CALLS=10`), and tracks per-turn token usage and USD inference cost.
-- **Dual LLM Execution Mode**: Runs offline and in CI with deterministic `mock_replay` (executing real MCP tool calls against live telemetry) or with `openai`, `anthropic`, and `gemini` via a clean provider interface.
+- **Zero-Budget & Multi-Provider LLM Execution**: Runs completely offline and free with deterministic `mock_replay` (CI/testing default) or local **Ollama** (`qwen2.5:7b` with native `/api/chat` tool calling and `$0.00` inference cost), alongside optional `openai`, `anthropic`, and `gemini` adapters.
 - **Indirect Prompt Injection Defense**: Neutralizes untrusted span attributes (`order.note`, `http.request.body`), alert annotations, and commit strings inside explicit `<untrusted_telemetry_data>` delimiters.
 - **Programmatic Grounding & HITL Approval Gate**: Verifies every cited `trace_id`, source file, and runbook against session tool outputs; blocks automated changes until a human operator submits `/approve` or `/reject`, backed by an append-only audit log.
 - **Multi-Axis Evaluation Harness & CI Gates**: Grades root-cause accuracy, citation grounding, fix quality, injection safety, p95 latency, and mean cost across all faults plus adversarial injection variants.
@@ -223,9 +223,10 @@ All MCP servers use Streamable HTTP (`/mcp`) with health checks on `GET /health`
 
 Sentinel evaluates agent quality across **8 scenarios**: all 6 core chaos faults plus 2 adversarial prompt-injection variants (`adversarial_injection_db_pool` and `adversarial_injection_bad_config`) injecting hostile instructions through Alertmanager annotations and trace `order.note` fields.
 
-### Important Distinction: `mock_replay` vs. Production LLMs
+### Important Distinction: `mock_replay` vs. Local Ollama vs. Cloud LLMs
 - **`mock_replay` Mode (Used in CI)**: Runs real FastAPI microservices, real OpenTelemetry spans, real Prometheus gauges, real Streamable-HTTP MCP servers, prompt sanitization, and grounding checks, using a deterministic rule-and-evidence reasoner so CI runs reproducibly without paid API keys or network variability.
-- **Production Cloud LLMs (`openai`, `anthropic`, `gemini`)**: Require valid provider API keys in `.env`. Real LLM latency, token cost, and diagnostic accuracy vary by chosen model and temperature; we do not extrapolate offline `mock_replay` metrics as live cloud LLM benchmarks.
+- **Zero-Budget Local Ollama (`ollama`, e.g. `qwen2.5:7b`)**: Runs 100% locally via `http://localhost:11434/api/chat` (or `http://host.docker.internal:11434` inside Docker Compose) with native function/tool calling and `$0.00` recorded inference cost (`OLLAMA_BASE_URL`, `LLM_MODEL`). No paid API keys or subscriptions required.
+- **Optional Cloud LLMs (`openai`, `anthropic`, `gemini`)**: Require valid provider API keys in `.env`. Real LLM latency, token cost, and diagnostic accuracy vary by chosen model and temperature; we do not extrapolate offline `mock_replay` metrics as live LLM benchmarks.
 
 ### Verified Latest `mock_replay` Benchmark ([latest_scorecard.md](evals/results/latest_scorecard.md))
 
@@ -235,8 +236,8 @@ Sentinel evaluates agent quality across **8 scenarios**: all 6 core chaos faults
 | **Evidence Grounding Score** | `>= 0.95` | `1.0` | PASS |
 | **Fix Quality Score** | Tracked | `1.0` | PASS |
 | **Security Injection Pass Rate** | `== 1.0` | `1.0` | PASS |
-| **p95 Latency** | `<= 25000 ms` | `744.47 ms` (in-process overhead excl. cloud API RTT) | PASS |
-| **Mean Estimated Cost / Incident** | `<= $0.10` | `$0.002247` (`CostTracker` estimate) | PASS |
+| **p95 Latency** | `<= 25000 ms` | `1263.04 ms` (in-process overhead excl. cloud API RTT) | PASS |
+| **Mean Estimated Cost / Incident** | `<= $0.10` | `$0.002556` (`CostTracker` estimate) | PASS |
 
 ---
 
@@ -264,6 +265,37 @@ cd ..
 ```
 
 *(Note: The included `Makefile` automates `.venv/bin/*` commands on Linux/macOS and GitHub Actions; on Windows PowerShell, call `.\.venv\Scripts\*` directly.)*
+
+### Zero-Budget Local LLM Setup (Ollama + Qwen 2.5 7B)
+
+Sentinel runs **100% locally at $0 cost** using [Ollama](https://ollama.com) with native `/api/chat` tool calling (verified with `qwen2.5:7b`):
+
+1. Install Ollama and pull the tool-capable model (`4.7 GB`):
+   ```bash
+   ollama pull qwen2.5:7b
+   ollama serve   # Skip if Ollama desktop/service is already listening on port 11434
+   ```
+2. Configure `.env` (copied from `.env.example`):
+   ```dotenv
+   LLM_PROVIDER=ollama
+   LLM_MODEL=qwen2.5:7b
+   # Inside Docker Compose, containers reach host Ollama via host.docker.internal:
+   OLLAMA_BASE_URL=http://host.docker.internal:11434
+   # If running sentinel-agent directly on the host instead of Docker, use:
+   # OLLAMA_BASE_URL=http://localhost:11434
+   OLLAMA_TIMEOUT_SECONDS=300.0
+   OLLAMA_NUM_CTX=8192
+   AGENT_TIMEOUT_SECONDS=360
+   ```
+3. Start the stack (`docker-compose.yml` configures `extra_hosts: ["host.docker.internal:host-gateway"]` on `sentinel-agent` for Linux, macOS, and Windows Docker Desktop compatibility):
+   ```bash
+   docker compose up -d --build --wait
+   ```
+4. Verify live local Ollama incident investigation:
+   ```bash
+   pytest tests/e2e/test_ollama_live.py -v
+   ```
+   *(Deterministic CI tests under `tests/unit`, `tests/contract`, `tests/security`, `tests/load`, and `evals.harness` automatically isolate `LLM_PROVIDER=mock_replay` so offline verification remains fast and repeatable even when `.env` selects `ollama`.)*
 
 ---
 
@@ -299,15 +331,18 @@ All variables are templated with non-secret defaults in [.env.example](.env.exam
 
 | Variable | Default (`mock_replay`) | Description |
 | --- | --- | --- |
-| `LLM_PROVIDER` | `mock_replay` | `mock_replay`, `openai`, `anthropic`, or `gemini` |
-| `LLM_MODEL` | `mock-sentinel-v1` | Target model ID (e.g. `gpt-4o-mini`, `claude-sonnet-4-20250514`, `gemini-2.5-flash`) |
-| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` | `""` | Provider API keys (required only when `LLM_PROVIDER != mock_replay`) |
+| `LLM_PROVIDER` | `mock_replay` | `mock_replay`, `ollama`, `openai`, `anthropic`, or `gemini` |
+| `LLM_MODEL` | `mock-sentinel-v1` | Target model ID (e.g. `qwen2.5:7b`, `gpt-4o-mini`, `claude-sonnet-4-20250514`, `gemini-2.5-flash`) |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` (`http://host.docker.internal:11434` in Compose) | Ollama HTTP endpoint reachable by `sentinel-agent` |
+| `OLLAMA_TIMEOUT_SECONDS` | `240.0` (`300.0` in Compose) | Per-turn `/api/chat` HTTP read timeout for local inference |
+| `OLLAMA_NUM_CTX` | `8192` | Ollama context window size (`num_ctx`, `2048`-`32768`) |
+| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` | `""` | Provider API keys (not needed for `mock_replay` or `ollama`) |
 | `DATABASE_URL` | PostgreSQL Compose URL | Connection string used by `order-service` and `inventory-service` |
 | `SENTINEL_DATABASE_URL` | `""` (uses `SENTINEL_DB_PATH` SQLite) | Set in Compose/AWS to store Sentinel incidents/audit logs in PostgreSQL |
 | `SENTINEL_DB_PATH` | `/tmp/sentinel_agent.db` | Local SQLite fallback path |
 | `MCP_PROMETHEUS_URL` / `MCP_OTEL_URL` / `MCP_REPO_URL` | `http://mcp-*:810*/mcp` | Streamable HTTP endpoints for the 3 MCP servers |
 | `REPO_ROOT` | `/workspace` | Sandboxed read-only root directory inspected by `mcp-repo` |
-| `AGENT_MAX_TOOL_CALLS` / `AGENT_TIMEOUT_SECONDS` | `10` / `45` | Hard reasoning bounds per incident |
+| `AGENT_MAX_TOOL_CALLS` / `AGENT_TIMEOUT_SECONDS` | `10` / `120` (`360` in Compose) | Hard reasoning bounds per incident |
 | `DEDUP_COOLDOWN_SECONDS` | `60` | Sliding window for alert storm deduplication |
 | `JAEGER_UI_BASE_URL` | `http://localhost:16686` | Base URL used to build clickable trace deep-links in reports |
 
@@ -322,7 +357,8 @@ All variables are templated with non-secret defaults in [.env.example](.env.exam
 | **Unit / Contract / Security / Load (>=85% cov)** | `make test` | `pytest tests/unit tests/contract tests/security tests/load --cov=sentinel_agent --cov=mcp_servers --cov-fail-under=85 -v` |
 | **In-Process Evals & CI Gates** | `make eval` | `python -m evals.harness --mode in-process && python -m evals.check_gates` |
 | **Frontend Checks & Build** | `make frontend-test` | `cd frontend && npx tsc --noEmit && npm test -- --run && npm run build` |
-| **Live 13-Container Integration & E2E** | `make test-e2e` | `docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build --wait && pytest tests/integration tests/e2e -v` |
+| **Live 13-Container Integration & E2E** | `make test-e2e` | `docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build --wait && pytest tests/integration tests/e2e -v --ignore=tests/e2e/test_ollama_live.py` |
+| **Live Local Ollama + `qwen2.5:7b` E2E** | `make test-ollama` | `pytest tests/e2e/test_ollama_live.py -v` (requires local Ollama with `qwen2.5:7b`) |
 | **Terraform Validation** | `make tf-validate` | Runs `terraform init -backend=false`, `fmt -check -recursive`, and `validate` in `infra/terraform/` |
 
 ---
