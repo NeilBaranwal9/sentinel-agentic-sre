@@ -1,7 +1,44 @@
+import {
+  STATIC_AUTH_SESSION,
+  STATIC_AWS_STATUS,
+  STATIC_BENCHMARK_REPORT,
+  STATIC_CHAOS_STATUS,
+  STATIC_CLOUDWATCH,
+  STATIC_DEMO_SCENARIOS,
+  STATIC_DYNAMODB,
+  STATIC_EVAL_REPORT,
+  STATIC_EXECUTIONS,
+  STATIC_IAM,
+  STATIC_INCIDENT_DETAILS,
+  STATIC_INCIDENTS,
+  STATIC_INTEGRATIONS,
+  STATIC_K8S_STATE,
+  STATIC_PM_ANALYTICS,
+  STATIC_POSTMORTEMS,
+  STATIC_PRS,
+  STATIC_REMEDIATIONS,
+  STATIC_S3_OBJECTS,
+  STATIC_SNS_STATUS,
+  STATIC_SQS_STATUS,
+  simulateStaticAwsPipeline,
+  simulateStaticLambdaInvoke,
+} from "../data/staticDemo";
 import type {
   ApprovalDecisionRequest,
+  AuthSessionStatus,
+  AWSCloudWatchResponse,
+  AWSDlqSimResponse,
+  AWSDynamoDBResponse,
+  AWSIAMResponse,
+  AWSLambdaInvokeResponse,
+  AWSPipelineRunResponse,
+  AWSS3ObjectsResponse,
+  AWSSNSStatusResponse,
+  AWSSQSStatusResponse,
+  AWSStatusResponse,
   BenchmarkReport,
   ChaosStatusResponse,
+  DemoScenarioSpec,
   EvalReport,
   ExecutionActionType,
   ExecutionRecord,
@@ -17,10 +54,19 @@ import type {
   StreamEventEnvelope,
 } from "../types/api";
 
-const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
+const API_BASE = ((import.meta.env.VITE_API_BASE as string | undefined) ?? "").replace(/\/+$/, "");
+const FORCE_STATIC_DEMO =
+  String(import.meta.env.VITE_STATIC_DEMO ?? "").toLowerCase() === "true";
+
+let staticFallbackEngaged = FORCE_STATIC_DEMO;
+
+export function isStaticDemoActive(): boolean {
+  return staticFallbackEngaged;
+}
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(`${API_BASE}${url}`, {
+    credentials: "include",
     headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
     ...init,
   });
@@ -28,12 +74,93 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     const text = await resp.text().catch(() => resp.statusText);
     throw new Error(`HTTP ${resp.status}: ${text}`);
   }
+  const ctype = resp.headers.get("content-type") ?? "";
+  if (ctype.includes("text/html")) {
+    throw new Error("HTML SPA fallback received instead of API JSON");
+  }
   return (await resp.json()) as T;
 }
 
+async function requestWithStaticFallback<T>(
+  url: string,
+  fallback: () => T,
+  init?: RequestInit
+): Promise<T> {
+  if (FORCE_STATIC_DEMO || (staticFallbackEngaged && !API_BASE)) {
+    staticFallbackEngaged = true;
+    return fallback();
+  }
+  try {
+    return await requestJson<T>(url, init);
+  } catch (err) {
+    if (!API_BASE) {
+      staticFallbackEngaged = true;
+      return fallback();
+    }
+    throw err;
+  }
+}
+
 export const sentinelApi = {
+  getAuthSession(): Promise<AuthSessionStatus> {
+    return requestWithStaticFallback<AuthSessionStatus>(
+      "/api/sentinel/auth/session",
+      () => STATIC_AUTH_SESSION
+    );
+  },
+
+  loginOperator(token: string, actor = "sre-operator"): Promise<AuthSessionStatus> {
+    return requestJson<AuthSessionStatus>("/api/sentinel/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ token, actor }),
+    });
+  },
+
+  logoutOperator(): Promise<{ status: string }> {
+    return requestJson<{ status: string }>("/api/sentinel/auth/logout", {
+      method: "POST",
+    });
+  },
+
+  getDemoScenarios(): Promise<DemoScenarioSpec[]> {
+    return requestWithStaticFallback<DemoScenarioSpec[]>(
+      "/api/sentinel/demo/scenarios",
+      () => STATIC_DEMO_SCENARIOS
+    );
+  },
+
+  triggerDemoScenario(scenarioId: string): Promise<{
+    status: string;
+    incident_id: string;
+    scenario_id: string;
+    is_simulated: boolean;
+  }> {
+    return requestWithStaticFallback(
+      `/api/sentinel/demo/incidents/${encodeURIComponent(scenarioId)}/trigger`,
+      () => ({
+        status: "accepted",
+        incident_id:
+          scenarioId === "demo-picoblocks-ts" ? "demo-picoblocks-ts" : "demo-db-pool",
+        scenario_id: scenarioId,
+        is_simulated: true,
+      }),
+      { method: "POST" }
+    );
+  },
+
+  generateDemoPostmortem(incidentId: string): Promise<PostmortemRecord> {
+    return requestWithStaticFallback<PostmortemRecord>(
+      `/api/sentinel/demo/incidents/${encodeURIComponent(incidentId)}/postmortem`,
+      () => STATIC_POSTMORTEMS[0],
+      { method: "POST" }
+    );
+  },
+
   getChaosStatus(): Promise<ChaosStatusResponse> {
-    return requestJson<ChaosStatusResponse>("/api/gateway/chaos/status");
+    return requestWithStaticFallback<ChaosStatusResponse>(
+      "/api/gateway/chaos/status",
+      () => STATIC_CHAOS_STATUS
+    );
   },
 
   injectFault(faultId: string): Promise<Record<string, unknown>> {
@@ -56,11 +183,17 @@ export const sentinelApi = {
   },
 
   listIncidents(limit = 50): Promise<IncidentSummary[]> {
-    return requestJson<IncidentSummary[]>(`/api/sentinel/incidents?limit=${limit}`);
+    return requestWithStaticFallback<IncidentSummary[]>(
+      `/api/sentinel/incidents?limit=${limit}`,
+      () => STATIC_INCIDENTS
+    );
   },
 
   getIncident(incidentId: string): Promise<IncidentDetailResponse> {
-    return requestJson<IncidentDetailResponse>(`/api/sentinel/incidents/${incidentId}`);
+    return requestWithStaticFallback<IncidentDetailResponse>(
+      `/api/sentinel/incidents/${incidentId}`,
+      () => STATIC_INCIDENT_DETAILS[incidentId] ?? STATIC_INCIDENT_DETAILS["demo-db-pool"]
+    );
   },
 
   approveIncident(
@@ -84,22 +217,34 @@ export const sentinelApi = {
   },
 
   getLatestEvals(): Promise<EvalReport> {
-    return requestJson<EvalReport>("/api/sentinel/evals/latest");
+    return requestWithStaticFallback<EvalReport>(
+      "/api/sentinel/evals/latest",
+      () => STATIC_EVAL_REPORT
+    );
   },
 
   getBenchmarks(): Promise<BenchmarkReport> {
-    return requestJson<BenchmarkReport>("/api/sentinel/evals/benchmarks");
+    return requestWithStaticFallback<BenchmarkReport>(
+      "/api/sentinel/evals/benchmarks",
+      () => STATIC_BENCHMARK_REPORT
+    );
   },
 
   getBenchmarkHistory(): Promise<BenchmarkReport[]> {
-    return requestJson<BenchmarkReport[]>("/api/sentinel/evals/history");
+    return requestWithStaticFallback<BenchmarkReport[]>(
+      "/api/sentinel/evals/history",
+      () => [STATIC_BENCHMARK_REPORT]
+    );
   },
 
   // --- Phase 1 & 2: Remediation & GitHub Draft PRs ---
 
   listRemediations(incidentId?: string): Promise<RemediationProposal[]> {
     const qs = incidentId ? `?incident_id=${encodeURIComponent(incidentId)}` : "";
-    return requestJson<RemediationProposal[]>(`/api/sentinel/remediations${qs}`);
+    return requestWithStaticFallback<RemediationProposal[]>(
+      `/api/sentinel/remediations${qs}`,
+      () => STATIC_REMEDIATIONS
+    );
   },
 
   generateRemediation(
@@ -144,14 +289,20 @@ export const sentinelApi = {
 
   listGitHubPRs(incidentId?: string): Promise<GitHubPRRecord[]> {
     const qs = incidentId ? `?incident_id=${encodeURIComponent(incidentId)}` : "";
-    return requestJson<GitHubPRRecord[]>(`/api/sentinel/github/prs${qs}`);
+    return requestWithStaticFallback<GitHubPRRecord[]>(
+      `/api/sentinel/github/prs${qs}`,
+      () => STATIC_PRS
+    );
   },
 
   // --- Phase 4: Approval-Gated Execution Center ---
 
   listExecutions(incidentId?: string): Promise<ExecutionRecord[]> {
     const qs = incidentId ? `?incident_id=${encodeURIComponent(incidentId)}` : "";
-    return requestJson<ExecutionRecord[]>(`/api/sentinel/executions${qs}`);
+    return requestWithStaticFallback<ExecutionRecord[]>(
+      `/api/sentinel/executions${qs}`,
+      () => STATIC_EXECUTIONS
+    );
   },
 
   proposeExecution(body: {
@@ -200,13 +351,19 @@ export const sentinelApi = {
   },
 
   getK8sState(): Promise<K8sClusterState> {
-    return requestJson<K8sClusterState>("/api/sentinel/execution/k8s/state");
+    return requestWithStaticFallback<K8sClusterState>(
+      "/api/sentinel/execution/k8s/state",
+      () => STATIC_K8S_STATE
+    );
   },
 
   // --- Phase 5: Postmortems & Intelligence ---
 
   listPostmortems(): Promise<PostmortemRecord[]> {
-    return requestJson<PostmortemRecord[]>("/api/sentinel/postmortems");
+    return requestWithStaticFallback<PostmortemRecord[]>(
+      "/api/sentinel/postmortems",
+      () => STATIC_POSTMORTEMS
+    );
   },
 
   generatePostmortem(incidentId: string): Promise<PostmortemRecord> {
@@ -216,7 +373,10 @@ export const sentinelApi = {
   },
 
   getPostmortemAnalytics(): Promise<PostmortemAnalytics> {
-    return requestJson<PostmortemAnalytics>("/api/sentinel/postmortems/analytics");
+    return requestWithStaticFallback<PostmortemAnalytics>(
+      "/api/sentinel/postmortems/analytics",
+      () => STATIC_PM_ANALYTICS
+    );
   },
 
   postmortemExportUrl(incidentId: string, format: "md" | "pdf"): string {
@@ -226,7 +386,113 @@ export const sentinelApi = {
   // --- Phase 3: Integrations ---
 
   getIntegrationsStatus(): Promise<IntegrationsStatusResponse> {
-    return requestJson<IntegrationsStatusResponse>("/api/sentinel/integrations/status");
+    return requestWithStaticFallback<IntegrationsStatusResponse>(
+      "/api/sentinel/integrations/status",
+      () => STATIC_INTEGRATIONS
+    );
+  },
+
+  // --- Zero-Cost LocalStack AWS Integration APIs ---
+
+  getAwsStatus(): Promise<AWSStatusResponse> {
+    return requestWithStaticFallback<AWSStatusResponse>(
+      "/api/sentinel/aws/status",
+      () => STATIC_AWS_STATUS
+    );
+  },
+
+  runAwsPipeline(scenarioId: string): Promise<AWSPipelineRunResponse> {
+    return requestWithStaticFallback<AWSPipelineRunResponse>(
+      "/api/sentinel/aws/pipeline/run",
+      () => simulateStaticAwsPipeline(scenarioId),
+      { method: "POST", body: JSON.stringify({ scenario_id: scenarioId }) }
+    );
+  },
+
+  getAwsS3Objects(prefix = ""): Promise<AWSS3ObjectsResponse> {
+    const qs = prefix ? `?prefix=${encodeURIComponent(prefix)}` : "";
+    return requestWithStaticFallback<AWSS3ObjectsResponse>(
+      `/api/sentinel/aws/s3/objects${qs}`,
+      () => STATIC_S3_OBJECTS
+    );
+  },
+
+  getAwsS3Object(key: string): Promise<{ key: string; content: string; content_type: string }> {
+    return requestWithStaticFallback(
+      `/api/sentinel/aws/s3/object?key=${encodeURIComponent(key)}`,
+      () => ({
+        key,
+        content_type: "application/json",
+        content: JSON.stringify(
+          {
+            key,
+            note: "Cloudflare Pages static demo snapshot — run docker compose up locally to view live LocalStack S3 object payloads.",
+          },
+          null,
+          2
+        ),
+      })
+    );
+  },
+
+  getAwsSqsStatus(): Promise<AWSSQSStatusResponse> {
+    return requestWithStaticFallback<AWSSQSStatusResponse>(
+      "/api/sentinel/aws/sqs/status",
+      () => STATIC_SQS_STATUS
+    );
+  },
+
+  simulateAwsDlq(): Promise<AWSDlqSimResponse> {
+    return requestWithStaticFallback<AWSDlqSimResponse>(
+      "/api/sentinel/aws/sqs/simulate-dlq",
+      () => ({
+        mode: "static_demo",
+        source_queue: "sentinel-incident-queue-dlq-demo",
+        dlq_name: "sentinel-incident-dlq-demo",
+        published_message_id: "msg-dlq-static-1",
+        delivery_attempts: 2,
+        moved_to_dlq: true,
+        dlq_message_count: 1,
+      }),
+      { method: "POST" }
+    );
+  },
+
+  getAwsSnsStatus(): Promise<AWSSNSStatusResponse> {
+    return requestWithStaticFallback<AWSSNSStatusResponse>(
+      "/api/sentinel/aws/sns/status",
+      () => STATIC_SNS_STATUS
+    );
+  },
+
+  invokeAwsLambda(scenarioId: string, forceError = false): Promise<AWSLambdaInvokeResponse> {
+    return requestWithStaticFallback<AWSLambdaInvokeResponse>(
+      "/api/sentinel/aws/lambda/invoke",
+      () => simulateStaticLambdaInvoke(scenarioId, forceError),
+      { method: "POST", body: JSON.stringify({ scenario_id: scenarioId, force_error: forceError }) }
+    );
+  },
+
+  getAwsDynamoDb(service = ""): Promise<AWSDynamoDBResponse> {
+    const qs = service ? `?service=${encodeURIComponent(service)}` : "";
+    return requestWithStaticFallback<AWSDynamoDBResponse>(
+      `/api/sentinel/aws/dynamodb/incidents${qs}`,
+      () => STATIC_DYNAMODB
+    );
+  },
+
+  getAwsIamPolicies(): Promise<AWSIAMResponse> {
+    return requestWithStaticFallback<AWSIAMResponse>(
+      "/api/sentinel/aws/iam/policies",
+      () => STATIC_IAM
+    );
+  },
+
+  getAwsCloudWatch(): Promise<AWSCloudWatchResponse> {
+    return requestWithStaticFallback<AWSCloudWatchResponse>(
+      "/api/sentinel/aws/cloudwatch/telemetry",
+      () => STATIC_CLOUDWATCH
+    );
   },
 
   subscribeIncidentStream(
@@ -234,7 +500,7 @@ export const sentinelApi = {
     onEvent: (envelope: StreamEventEnvelope) => void,
     onError?: (err: Event) => void
   ): () => void {
-    if (typeof EventSource === "undefined") {
+    if (FORCE_STATIC_DEMO || staticFallbackEngaged || typeof EventSource === "undefined") {
       return () => {};
     }
     const es = new EventSource(`${API_BASE}/api/sentinel/incidents/${incidentId}/stream`);
@@ -256,17 +522,16 @@ export const sentinelApi = {
     for (const evType of eventTypes) {
       es.addEventListener(evType, (msg: Event) => {
         const messageEvent = msg as MessageEvent<string>;
-        if (!messageEvent.data) return;
         try {
           const parsed = JSON.parse(messageEvent.data) as StreamEventEnvelope;
           onEvent(parsed);
         } catch {
-          // Ignore malformed event payloads safely
+          // ignore malformed heartbeat chunk
         }
       });
     }
-    es.onerror = (err: Event) => {
-      if (onError) onError(err);
+    es.onerror = (ev: Event) => {
+      onError?.(ev);
     };
     return () => {
       es.close();

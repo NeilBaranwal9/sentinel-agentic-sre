@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Cpu, FileText, Plug, ShieldAlert, Sparkles, Wrench } from "lucide-react";
-import { sentinelApi } from "./api/client";
+import { Cloud, Cpu, FileText, Lock, LogOut, Play, Plug, ShieldAlert, Sparkles, Unlock, Wrench } from "lucide-react";
+import { isStaticDemoActive, sentinelApi } from "./api/client";
+import { AwsArchitectureTab } from "./components/AwsArchitectureTab";
 import { ChaosControlPanel } from "./components/ChaosControlPanel";
 import { EvalScorecardTab } from "./components/EvalScorecardTab";
 import { ExecutionCenterTab } from "./components/ExecutionCenterTab";
@@ -10,8 +11,17 @@ import { PostmortemCenterTab } from "./components/PostmortemCenterTab";
 import { RemediationCenterTab } from "./components/RemediationCenterTab";
 import { TriageReportGate } from "./components/TriageReportGate";
 import type {
+  AuthSessionStatus,
+  AWSCloudWatchResponse,
+  AWSDynamoDBResponse,
+  AWSIAMResponse,
+  AWSS3ObjectsResponse,
+  AWSSNSStatusResponse,
+  AWSSQSStatusResponse,
+  AWSStatusResponse,
   BenchmarkReport,
   ChaosStatusResponse,
+  DemoScenarioSpec,
   EvalReport,
   ExecutionRecord,
   GitHubPRRecord,
@@ -44,7 +54,7 @@ export interface AppProps {
   api?: SentinelApiLike;
 }
 
-type TabId = "command" | "remediation" | "execution" | "postmortems" | "integrations" | "evals";
+type TabId = "command" | "aws" | "remediation" | "execution" | "postmortems" | "integrations" | "evals";
 
 export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
   const [activeTab, setActiveTab] = useState<TabId>("command");
@@ -69,6 +79,62 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
   const [loadingIntegrations, setLoadingIntegrations] = useState(false);
   const [busySentinel2, setBusySentinel2] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [authSession, setAuthSession] = useState<AuthSessionStatus | null>(null);
+  const [demoScenarios, setDemoScenarios] = useState<DemoScenarioSpec[]>([]);
+  const [showLoginModal, setShowLoginModal] = useState(false);
+  const [loginToken, setLoginToken] = useState("");
+  const [loginActor, setLoginActor] = useState("sre-operator");
+  const [busyDemoId, setBusyDemoId] = useState<string | null>(null);
+  const [awsStatus, setAwsStatus] = useState<AWSStatusResponse | null>(null);
+  const [awsS3, setAwsS3] = useState<AWSS3ObjectsResponse | null>(null);
+  const [awsSqs, setAwsSqs] = useState<AWSSQSStatusResponse | null>(null);
+  const [awsSns, setAwsSns] = useState<AWSSNSStatusResponse | null>(null);
+  const [awsDdb, setAwsDdb] = useState<AWSDynamoDBResponse | null>(null);
+  const [awsIam, setAwsIam] = useState<AWSIAMResponse | null>(null);
+  const [awsCw, setAwsCw] = useState<AWSCloudWatchResponse | null>(null);
+  const [loadingAws, setLoadingAws] = useState(false);
+
+  const loadAwsData = useCallback(async () => {
+    if (!api.getAwsStatus) return;
+    setLoadingAws(true);
+    try {
+      const [st, s3Res, sqsRes, snsRes, ddbRes, iamRes, cwRes] = await Promise.allSettled([
+        api.getAwsStatus(),
+        api.getAwsS3Objects ? api.getAwsS3Objects() : Promise.resolve(null),
+        api.getAwsSqsStatus ? api.getAwsSqsStatus() : Promise.resolve(null),
+        api.getAwsSnsStatus ? api.getAwsSnsStatus() : Promise.resolve(null),
+        api.getAwsDynamoDb ? api.getAwsDynamoDb() : Promise.resolve(null),
+        api.getAwsIamPolicies ? api.getAwsIamPolicies() : Promise.resolve(null),
+        api.getAwsCloudWatch ? api.getAwsCloudWatch() : Promise.resolve(null),
+      ]);
+      if (st.status === "fulfilled") setAwsStatus(st.value);
+      if (s3Res.status === "fulfilled" && s3Res.value) setAwsS3(s3Res.value);
+      if (sqsRes.status === "fulfilled" && sqsRes.value) setAwsSqs(sqsRes.value);
+      if (snsRes.status === "fulfilled" && snsRes.value) setAwsSns(snsRes.value);
+      if (ddbRes.status === "fulfilled" && ddbRes.value) setAwsDdb(ddbRes.value);
+      if (iamRes.status === "fulfilled" && iamRes.value) setAwsIam(iamRes.value);
+      if (cwRes.status === "fulfilled" && cwRes.value) setAwsCw(cwRes.value);
+    } finally {
+      setLoadingAws(false);
+    }
+  }, [api]);
+
+  const loadDemoAndAuth = useCallback(async () => {
+    try {
+      const [sessRes, scenRes] = await Promise.allSettled([
+        api.getAuthSession ? api.getAuthSession() : Promise.resolve(null),
+        api.getDemoScenarios ? api.getDemoScenarios() : Promise.resolve([]),
+      ]);
+      if (sessRes.status === "fulfilled" && sessRes.value) {
+        setAuthSession(sessRes.value);
+      }
+      if (scenRes.status === "fulfilled" && Array.isArray(scenRes.value)) {
+        setDemoScenarios(scenRes.value);
+      }
+    } catch {
+      // Optional in standalone unit mocks
+    }
+  }, [api]);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -158,14 +224,16 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
   }, [api]);
 
   useEffect(() => {
+    void loadDemoAndAuth();
     void refreshAll();
     void loadEvals();
+    void loadAwsData();
     void loadSentinel2Data(selectedId);
     const timer = window.setInterval(() => {
       void refreshAll();
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [refreshAll, loadEvals, loadSentinel2Data, selectedId]);
+  }, [loadDemoAndAuth, refreshAll, loadEvals, loadAwsData, loadSentinel2Data, selectedId]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -278,6 +346,46 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
     }
   };
 
+  const handleTriggerDemo = async (scenarioId: string) => {
+    if (!api.triggerDemoScenario) return;
+    setBusyDemoId(scenarioId);
+    setErrorBanner(null);
+    try {
+      const res = await api.triggerDemoScenario(scenarioId);
+      await refreshAll();
+      setSelectedId(res.incident_id);
+      await loadIncidentDetail(res.incident_id);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed triggering demo scenario");
+    } finally {
+      setBusyDemoId(null);
+    }
+  };
+
+  const handleOperatorLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!api.loginOperator || !loginToken.trim()) return;
+    setErrorBanner(null);
+    try {
+      const sess = await api.loginOperator(loginToken.trim(), loginActor.trim() || "sre-operator");
+      setAuthSession(sess);
+      setLoginToken("");
+      setShowLoginModal(false);
+      await loadSentinel2Data(selectedId);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Operator sign-in failed");
+    }
+  };
+
+  const handleOperatorLogout = async () => {
+    if (!api.logoutOperator) return;
+    await api.logoutOperator().catch(() => undefined);
+    await loadDemoAndAuth();
+  };
+
+  const isDemoPublic = Boolean(authSession?.demo_mode);
+  const isOperator = !authSession?.auth_enforced || Boolean(authSession?.authenticated);
+
   const selectedIncidentSummary = selectedId
     ? (incidents.find((i) => i.incident_id === selectedId) ?? null)
     : null;
@@ -296,6 +404,27 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
                 <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-sky-300">
                   SRE Agent
                 </span>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-2 text-[11px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded bg-amber-500/20 px-2 py-0.5 font-bold uppercase text-amber-300 ring-1 ring-amber-500/30">
+              {awsStatus?.environment_badge ?? "LOCAL AWS EMULATION — NO AWS RESOURCES DEPLOYED"}
+            </span>
+            <span className="rounded bg-sky-500/20 px-2 py-0.5 font-bold uppercase text-sky-300 ring-1 ring-sky-500/30">
+              {awsStatus?.iac_badge ?? "TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED"}
+            </span>
+          </div>
+          {isStaticDemoActive() && (
+            <span className="text-slate-400">
+              Cloudflare Pages Static Mode (No live backend attached · Zero AWS spend)
+            </span>
+          )}
+        </div>
+
+        {isDemoPublic && (
+                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-300 ring-1 ring-amber-500/40">
+                    Public Demo Mode
+                  </span>
+                )}
               </h1>
               <p className="text-xs text-slate-400">
                 Agentic Incident Response · Custom MCP · OpenTelemetry · HITL Approval
@@ -304,6 +433,28 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
           </div>
 
           <nav className="flex flex-wrap items-center gap-2" aria-label="Main Tabs">
+            {authSession?.auth_enforced && (
+              isOperator ? (
+                <button
+                  type="button"
+                  onClick={() => void handleOperatorLogout()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-950/50 px-2.5 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-900/60"
+                >
+                  <Unlock className="h-3.5 w-3.5" />
+                  Operator ({authSession.actor})
+                  <LogOut className="ml-1 h-3 w-3" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowLoginModal(true)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-600 bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+                >
+                  <Lock className="h-3.5 w-3.5 text-amber-400" />
+                  Operator Sign-In
+                </button>
+              )
+            )}
             <button
               type="button"
               onClick={() => setActiveTab("command")}
@@ -314,6 +465,21 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
               }`}
             >
               Incident Command &amp; Chaos
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab("aws");
+                void loadAwsData();
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                activeTab === "aws"
+                  ? "bg-sky-600 text-white"
+                  : "border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
+              }`}
+            >
+              <Cloud className="h-3.5 w-3.5" />
+              AWS &amp; LocalStack
             </button>
             <button
               type="button"
@@ -395,6 +561,73 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
       </header>
 
       <main className="mx-auto max-w-7xl space-y-5 px-4 py-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-2 text-[11px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded bg-amber-500/20 px-2 py-0.5 font-bold uppercase text-amber-300 ring-1 ring-amber-500/30">
+              {awsStatus?.environment_badge ?? "LOCAL AWS EMULATION — NO AWS RESOURCES DEPLOYED"}
+            </span>
+            <span className="rounded bg-sky-500/20 px-2 py-0.5 font-bold uppercase text-sky-300 ring-1 ring-sky-500/30">
+              {awsStatus?.iac_badge ?? "TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED"}
+            </span>
+          </div>
+          {isStaticDemoActive() && (
+            <span className="text-slate-400">
+              Cloudflare Pages Static Mode (No live backend attached · Zero AWS spend)
+            </span>
+          )}
+        </div>
+
+        {isDemoPublic && (
+          <div className="rounded-xl border border-amber-500/30 bg-amber-950/30 px-4 py-2.5 text-xs text-amber-100">
+            <span className="font-semibold text-amber-300">Interactive Public Portfolio Demo:</span>{" "}
+            Visitors can browse seeded incidents, simulate predefined workflows, inspect grounded RCA &amp;
+            proposed diffs, generate demo postmortems, and inspect benchmarks.{" "}
+            {isOperator
+              ? "Operator session active — authenticated HITL actions unlocked."
+              : "Real remediation execution, approvals, draft PRs, and environment secrets remain locked to authenticated operators."}
+          </div>
+        )}
+
+        {showLoginModal && (
+          <form
+            onSubmit={(e) => void handleOperatorLogin(e)}
+            className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-700 bg-slate-900 p-4 text-xs"
+          >
+            <div>
+              <label className="mb-1 block text-slate-400">Operator Actor</label>
+              <input
+                type="text"
+                value={loginActor}
+                onChange={(e) => setLoginActor(e.target.value)}
+                className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              />
+            </div>
+            <div className="min-w-[240px] flex-1">
+              <label className="mb-1 block text-slate-400">Operator Token</label>
+              <input
+                type="password"
+                value={loginToken}
+                onChange={(e) => setLoginToken(e.target.value)}
+                placeholder="Enter OPERATOR_AUTH_TOKEN"
+                className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              />
+            </div>
+            <button
+              type="submit"
+              className="rounded-lg bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-500"
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowLoginModal(false)}
+              className="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300 hover:bg-slate-800"
+            >
+              Cancel
+            </button>
+          </form>
+        )}
+
         {errorBanner && (
           <div
             role="alert"
@@ -413,13 +646,56 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
 
         {activeTab === "command" ? (
           <>
-            <ChaosControlPanel
-              chaosStatus={chaosStatus}
-              busyFault={busyFault}
-              onInjectFault={(fid) => void handleInjectFault(fid)}
-              onResetAll={() => void handleResetAll()}
-              onToggleTraffic={(en, md) => void handleToggleTraffic(en, md)}
-            />
+            {isDemoPublic && demoScenarios.length > 0 ? (
+              <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+                <div className="mb-3 flex items-center justify-between">
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-100">
+                      Simulated Demo Incident Launcher
+                    </h2>
+                    <p className="text-xs text-slate-400">
+                      Trigger deterministic portfolio scenarios (zero paid LLM spend, zero live infra mutation).
+                    </p>
+                  </div>
+                </div>
+                <div className="grid gap-3 md:grid-cols-3">
+                  {demoScenarios.map((scen) => (
+                    <div
+                      key={scen.scenario_id}
+                      className="flex flex-col justify-between rounded-lg border border-slate-800 bg-slate-950/70 p-3"
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-sky-300">{scen.service}</span>
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-slate-300">
+                            {scen.severity}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs font-medium text-slate-100">{scen.title}</p>
+                        <p className="mt-1 text-[11px] text-slate-400">{scen.description}</p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={busyDemoId !== null}
+                        onClick={() => void handleTriggerDemo(scen.scenario_id)}
+                        className="mt-3 inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        {busyDemoId === scen.scenario_id ? "Simulating..." : "Simulate Incident"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ) : (
+              <ChaosControlPanel
+                chaosStatus={chaosStatus}
+                busyFault={busyFault}
+                onInjectFault={(fid) => void handleInjectFault(fid)}
+                onResetAll={() => void handleResetAll()}
+                onToggleTraffic={(en, md) => void handleToggleTraffic(en, md)}
+              />
+            )}
             <LiveInvestigationView
               incidents={incidents}
               selectedId={selectedId}
@@ -434,6 +710,26 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
               onReject={(id, actor, cmt) => void handleReject(id, actor, cmt)}
             />
           </>
+        ) : activeTab === "aws" ? (
+          <AwsArchitectureTab
+            awsStatus={awsStatus}
+            s3Data={awsS3}
+            sqsData={awsSqs}
+            snsData={awsSns}
+            ddbData={awsDdb}
+            iamData={awsIam}
+            cwData={awsCw}
+            loading={loadingAws}
+            onRefresh={() => void loadAwsData()}
+            onRunPipeline={async (sid) => (api.runAwsPipeline ? await api.runAwsPipeline(sid) : null)}
+            onSimulateDlq={async () => (api.simulateAwsDlq ? await api.simulateAwsDlq() : null)}
+            onInvokeLambda={async (sid, forceErr) =>
+              api.invokeAwsLambda ? await api.invokeAwsLambda(sid, forceErr) : null
+            }
+            onFetchS3Object={async (key) =>
+              api.getAwsS3Object ? await api.getAwsS3Object(key) : null
+            }
+          />
         ) : activeTab === "remediation" ? (
           <RemediationCenterTab
             selectedIncident={selectedIncidentSummary}
@@ -512,7 +808,12 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
             busy={busySentinel2}
             onGenerate={(incidentId) =>
               void withBusyAction("Generate postmortem", async () => {
-                await api.generatePostmortem?.(incidentId);
+                const inc = incidents.find((i) => i.incident_id === incidentId);
+                if (isDemoPublic && (inc?.is_simulated || incidentId.startsWith("demo-")) && api.generateDemoPostmortem) {
+                  await api.generateDemoPostmortem(incidentId);
+                } else {
+                  await api.generatePostmortem?.(incidentId);
+                }
               })
             }
             exportUrl={(incidentId, fmt) =>
