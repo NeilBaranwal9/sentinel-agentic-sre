@@ -1,0 +1,125 @@
+networks:
+  sentinel-net:
+    driver: bridge
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sentinel-minimal-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sentinel}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinel_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-sentinel}
+    ports:
+      - "127.0.0.1:5432:5432"
+    networks:
+      - sentinel-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sentinel} -d ${POSTGRES_DB:-sentinel}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  localstack:
+    image: localstack/localstack:4.4.0
+    container_name: sentinel-minimal-localstack
+    environment:
+      SERVICES: s3,sqs,sns,lambda,dynamodb,iam,logs,cloudwatch,sts
+      DEBUG: "0"
+      DOCKER_HOST: unix:///var/run/docker.sock
+      LAMBDA_DOCKER_NETWORK: ${COMPOSE_PROJECT_NAME:-sentinel}_sentinel-net
+    ports:
+      - "127.0.0.1:4566:4566"
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock"
+    networks:
+      - sentinel-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:4566/_localstack/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  localstack-init:
+    build:
+      context: .
+      dockerfile: sentinel_agent/Dockerfile
+    container_name: sentinel-minimal-localstack-init
+    command: ["python", "-m", "sentinel_agent.aws.bootstrap_cli"]
+    environment:
+      AWS_INTEGRATION_ENABLED: "true"
+      AWS_ZERO_COST_LOCAL_ONLY: "true"
+      AWS_ENDPOINT_URL: http://localstack:4566
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-test}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-test}
+    networks:
+      - sentinel-net
+    depends_on:
+      localstack:
+        condition: service_healthy
+    restart: "no"
+
+  sentinel-agent:
+    build:
+      context: .
+      dockerfile: sentinel_agent/Dockerfile
+    container_name: sentinel-minimal-agent
+    environment:
+      LLM_PROVIDER: mock_replay
+      LLM_MODEL: mock-sentinel-v1
+      DEMO_MODE: "true"
+      ENVIRONMENT: dev
+      OPERATOR_AUTH_REQUIRED: "true"
+      OPERATOR_AUTH_TOKEN: ${OPERATOR_AUTH_TOKEN:-local-demo-operator-token}
+      SESSION_SIGNING_SECRET: ${SESSION_SIGNING_SECRET:-local-demo-session-signing-secret}
+      SENTINEL_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-sentinel}:${POSTGRES_PASSWORD:-sentinel_dev_password}@postgres:5432/${POSTGRES_DB:-sentinel}
+      AWS_INTEGRATION_ENABLED: "true"
+      AWS_ZERO_COST_LOCAL_ONLY: "true"
+      AWS_ENDPOINT_URL: http://localstack:4566
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    ports:
+      - "8000:8000"
+    networks:
+      - sentinel-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  sentinel-ui:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: sentinel-minimal-ui
+    environment:
+      NGINX_RESOLVER: "127.0.0.11"
+      SENTINEL_AGENT_HOST: "sentinel-agent:8000"
+      API_GATEWAY_HOST: "disabled"
+    ports:
+      - "3000:3000"
+    networks:
+      - sentinel-net
+    depends_on:
+      sentinel-agent:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 10

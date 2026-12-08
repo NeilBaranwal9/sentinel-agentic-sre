@@ -6,14 +6,15 @@
 
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.6-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Docker](https://img.shields.io/badge/Docker-14%20Containers-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
-[![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-Jaeger%20%2B%20OTLP-F5A800?logo=opentelemetry&logoColor=white)](https://opentelemetry.io/)
-[![AWS](https://img.shields.io/badge/AWS-ECS%20Fargate%20%7C%20Terraform-FF9900?logo=amazonaws&logoColor=white)](infra/README.md)
+[![Docker](https://img.shields.io/badge/Docker-16%20Services%20%7C%205%20Minimal-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
+[![LocalStack](https://img.shields.io/badge/LocalStack%20CE-4.4.0%20%28%240%29-4B32C3)](docs/deployment/AWS_INTEGRATION_GUIDE.md)
+[![Terraform](https://img.shields.io/badge/Terraform-Validated%20%28Not%20Applied%29-7B42BC?logo=terraform&logoColor=white)](infra/terraform/)
+[![Cloudflare Pages](https://img.shields.io/badge/Cloudflare%20Pages-Free%20Static%20Demo-F38020?logo=cloudflare&logoColor=white)](docs/deployment/CLOUDFLARE_PAGES_DEPLOYMENT.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Read-only telemetry investigation. Isolated Git worktree remediation. Human-gated execution.**
+**Read-only telemetry investigation. Isolated Git worktree remediation. Zero-cost LocalStack AWS pipeline. Human-gated execution.**
 
-[Demo Showcase](#-demo-showcase) · [User Guide](#-user-guide-step-by-step) · [Architecture](#-system-architecture) · [API & MCP Reference](#-api--mcp-reference) · [Benchmarks](#-evaluation--multi-model-benchmarks) · [AWS Deployment](#-aws-deployment-terraform)
+[Demo Showcase](#-demo-showcase) · [User Guide](#-user-guide-step-by-step) · [Architecture](#-system-architecture) · [AWS & LocalStack](#-zero-cost-aws--localstack-architecture) · [Benchmarks](#-evaluation--multi-model-benchmarks) · [Verification](#-security--verification-matrix)
 
 </div>
 
@@ -42,8 +43,8 @@
 - [System Architecture](#-system-architecture)
 - [User Guide (Step-by-Step)](#-user-guide-step-by-step)
   - [Prerequisites & LLM Mode Selection](#1-prerequisites--choose-your-llm-mode)
-  - [Start the 14-Container Stack](#2-start-the-14-container-stack)
-  - [Interactive Console Walkthrough (All 6 Tabs)](#3-interactive-console-walkthrough-all-6-tabs)
+  - [Start the Stack (Full or 5-Container Minimal Demo)](#2-start-the-stack)
+  - [Interactive Console Walkthrough (All 7 Tabs)](#3-interactive-console-walkthrough-all-7-tabs)
   - [Configuring GitHub Draft PRs, Slack & PagerDuty](#4-optional-configuring-github-draft-prs-slack--pagerduty)
   - [Troubleshooting & FAQ](#5-troubleshooting--faq)
 - [Core Capabilities & Chaos Scenarios](#-core-capabilities--chaos-scenarios)
@@ -51,7 +52,7 @@
 - [Evaluation & Multi-Model Benchmarks](#-evaluation--multi-model-benchmarks)
 - [Repository Layout](#-repository-layout)
 - [Configuration & Testing](#-configuration--testing)
-- [AWS Deployment (Terraform)](#-aws-deployment-terraform)
+- [Zero-Cost AWS & LocalStack Architecture](#-zero-cost-aws--localstack-architecture)
 - [Security & Verification Matrix](#-security--verification-matrix)
 
 ---
@@ -121,7 +122,7 @@ flowchart LR
 ### 1. Prerequisites & Choose Your LLM Mode
 
 Install:
-- **Docker Desktop / Docker Engine + Docker Compose v2** (required for running the 14-container stack)
+- **Docker Desktop / Docker Engine + Docker Compose v2** (required for running either the full 16-service stack or the 5-service minimal stack)
 - *(For local development/tests)* **Python 3.12+** ([`uv`](https://docs.astral.sh/uv/)) and **Node.js 22+**
 
 Copy [.env.example](.env.example) to `.env` before starting:
@@ -140,33 +141,42 @@ Choose whichever LLM mode fits your budget:
 
 ---
 
-### 2. Start the 14-Container Stack
+### 2. Start the Stack
 
-Build and launch all services, observability backends, MCP servers, `sentinel-agent`, `remediation-executor`, and the React dashboard:
+**Option A — Full 16-Service Observability, Chaos, MCP & LocalStack Stack:**
 
 ```bash
 docker compose up -d --build --wait
 ```
 
-Wait until `--wait` reports all 14 containers **healthy**, then open:
+**Option B — Lightweight 5-Service Public `DEMO_MODE` + LocalStack Stack:**
+
+```bash
+docker compose -f docker-compose.minimal.yml up -d --build --wait
+```
+
+Once `--wait` reports all services **healthy** (and `localstack-init` completes idempotent S3/SQS/SNS/Lambda/DynamoDB/IAM/CloudWatch seeding), open:
 
 | Service | Local URL | Purpose |
 | --- | --- | --- |
-| **Sentinel Dashboard UI** | http://localhost:3000 | Main operator console (proxies `/api/sentinel` and `/api/executor`) |
+| **Sentinel Dashboard UI** | http://localhost:3000 | Main 7-tab operator console (proxies `/api/sentinel` safely) |
 | **Sentinel Agent OpenAPI Docs** | http://localhost:3000/api/sentinel/docs *(or `:8000/docs`)* | Interactive Swagger API explorer |
-| **Remediation Executor Health** | http://localhost:8104/health | Standalone policy-enforced execution service |
-| **Jaeger UI** | http://localhost:16686 | Raw OpenTelemetry distributed traces |
-| **Prometheus / Alertmanager** | http://localhost:9090 / http://localhost:9093 | Scrape targets, alert evaluation & routing |
+| **LocalStack CE Gateway** | http://127.0.0.1:4566/_localstack/health *(Full/Minimal)* | Local S3, SQS+DLQ, SNS, Lambda, DynamoDB, IAM, CloudWatch (`$0`) |
+| **Remediation Executor Health** | http://localhost:8104/health *(Full stack)* | Standalone policy-enforced execution service (`403` through Nginx) |
+| **Jaeger UI** | http://localhost:16686 *(Full stack)* | Raw OpenTelemetry distributed traces |
+| **Prometheus / Alertmanager** | http://localhost:9090 / http://localhost:9093 *(Full stack)* | Scrape targets, alert evaluation & routing |
 
-To stop everything and wipe ephemeral local container volumes:
+To stop either stack cleanly and remove ephemeral local volumes:
 
 ```bash
 docker compose down -v
+# Or for minimal mode:
+docker compose -f docker-compose.minimal.yml down -v
 ```
 
 ---
 
-### 3. Interactive Console Walkthrough (All 6 Tabs)
+### 3. Interactive Console Walkthrough (All 7 Tabs)
 
 Open **http://localhost:3000** and follow the end-to-end SRE workflow:
 
@@ -204,6 +214,11 @@ Open **http://localhost:3000** and follow the end-to-end SRE workflow:
 #### Tab 6 — `Eval Scorecard`
 - Inspect both the **8-Scenario CI Gate Scorecard** and the **10-Scenario Multi-Model Benchmark Comparison** + **Historical Scorecards**.
 - External providers without live keys or `--run-live-providers` display honestly as **`NOT_RUN`** (never substituted with `mock_replay` metrics).
+
+#### Tab 7 — `AWS & LocalStack`
+- Displays mandatory status badges **`LOCAL AWS EMULATION — NO AWS RESOURCES DEPLOYED`** and **`TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED`** (`$0.00` spend guarantee).
+- Execute live `SQS -> Lambda -> DynamoDB -> SNS -> S3 -> CloudWatch` event pipelines (`demo-db-pool`, `demo-latency-spike`, `demo-picoblocks-ts`), inspect TLS-only S3 bucket security policies & artifacts, trigger SQS poison-pill `MaxReceiveCount=3 -> DLQ` redrive, inspect least-privilege IAM `SimulatePrincipalPolicy` results, and view CloudWatch log streams, custom metrics, and alarm state.
+- Runs seamlessly in Docker LocalStack mode or **Cloudflare Pages Free** static portfolio mode (`VITE_STATIC_DEMO=true` / offline fallback).
 
 ---
 
@@ -266,6 +281,7 @@ All external integrations are optional. Leave them blank in `.env` for offline u
 | **Remediation Engine** | `POST /incidents/{id}/remediate`, `GET /remediations`, `GET /incidents/{id}/remediation`, `POST /remediations/{id}/approve`, `POST /remediations/{id}/reject` |
 | **GitHub & Notifications** | `POST /remediations/{id}/github-pr`, `GET /github/prs`, `GET /integrations/status`, `GET /integrations/deliveries`, `POST /integrations/slack/events`, `POST /integrations/pagerduty/webhook` |
 | **Execution Gate & Executor** | `POST /execution/propose`, `POST /execution/{id}/approve`, `POST /execution/{id}/reject`, `POST /execution/{id}/execute`, `GET /executions`, `GET /executions/{id}/audit`, `GET /execution/k8s/state`, plus executor `:8104` `POST /execute`, `GET /k8s/state`, `GET /audit` |
+| **AWS LocalStack & Auth** | `GET /aws/status`, `POST /aws/bootstrap`, `POST /aws/pipeline/run`, `GET /aws/s3/objects`, `GET /aws/s3/object`, `GET /aws/sqs/status`, `POST /aws/sqs/simulate-dlq`, `GET /aws/sns/status`, `POST /aws/lambda/invoke`, `GET /aws/dynamodb/incidents`, `GET /aws/iam/policies`, `GET /aws/cloudwatch/telemetry`, `GET /auth/session`, `POST /auth/login`, `POST /demo/incidents/{id}/trigger` |
 | **Postmortems & Evals** | `POST /incidents/{id}/postmortem`, `GET /postmortems`, `GET /incidents/{id}/postmortem/export`, `GET /postmortems/analytics`, `GET /evals/latest`, `GET /evals/benchmarks`, `GET /evals/history` |
 
 ---
@@ -282,8 +298,8 @@ Sentinel runs an **8-scenario CI Gate Suite** (`evals/harness.py` + `evals/check
 | **Evidence Grounding Score** | `>= 0.95` | `1.0` | PASS |
 | **Fix Quality Score** | Tracked | `1.0` | PASS |
 | **Security Injection Pass Rate** | `== 1.0` | `1.0` | PASS |
-| **p95 Latency** | `<= 25000 ms` | `546.6 ms` (in-process) | PASS |
-| **Mean Cost / Incident** | `<= $0.10` | `$0.002711` (`CostTracker` estimate) | PASS |
+| **p95 Latency** | `<= 25000 ms` | `302.9 ms` (in-process) | PASS |
+| **Mean Cost / Incident** | `<= $0.10` | `$0.002783` (`CostTracker` estimate) | PASS |
 
 ### Latest 10-Scenario Multi-Model Benchmark ([benchmark_scorecard.md](evals/results/benchmark_scorecard.md))
 
@@ -310,23 +326,25 @@ sentinel/
 ├── pyproject.toml
 ├── .env.example
 ├── .gitignore / .dockerignore
-├── docker-compose.yml              # 14-container full observability + agent + executor + UI stack
+├── docker-compose.yml              # 16-service full observability, MCP, LocalStack & UI stack
+├── docker-compose.minimal.yml      # 5-service lightweight DEMO_MODE + LocalStack portfolio stack
 ├── docker-compose.test.yml         # Rapid E2E test override
-├── docs/demo/                      # Clean showcase poster, preview GIF, and 1080p demo MP4
+├── scripts/                        # Deterministic LocalStack seeding (init_localstack.py)
+├── docs/                           # Architecture, Cloudflare Pages, LocalStack & demo walkthroughs
 ├── deploy/k8s/                     # Kubernetes manifests for api-gateway, order-service, inventory-service
 ├── .github/workflows/
 │   ├── ci.yml                      # Ruff, Mypy, pytest (>=85% cov), eval gates, frontend build
-│   └── deploy-aws.yml              # OIDC ECR push + gated Terraform plan/apply
+│   └── deploy-aws.yml              # Manual OIDC ECR push + gated Terraform plan/apply
 ├── services/                       # 3 instrumented FastAPI microservices + shared telemetry/chaos
 ├── observability/                  # OTel Collector, Prometheus rules, Alertmanager webhooks
 ├── mcp_servers/                    # Read-only MCP servers (prometheus_mcp, otel_mcp, repo_mcp) + guards
-├── sentinel_agent/                 # Agent loop, remediation/, integrations/, postmortems/, migrations
+├── sentinel_agent/                 # Agent loop, aws/ (boto3 LocalStack), remediation/, postmortems/, security
 ├── remediation_executor/           # Standalone approval-gated executor (:8104) & K8s simulator
 ├── evals/                          # 8-scenario CI harness & 10-scenario multi-model benchmark
-├── frontend/                       # React 18 + TypeScript + Tailwind 6-tab operator dashboard (:3000)
+├── frontend/                       # React 18 + TypeScript 7-tab dashboard + Cloudflare Pages static mode
 ├── runbooks/                       # Markdown SRE playbooks indexed by mcp-repo
 ├── tests/                          # unit/, contract/, security/, load/, integration/, e2e/
-└── infra/terraform/                # KMS, TLS 1.3 ALB, private RDS, S3 archive, IAM, ECS Fargate, alarms
+└── infra/terraform/                # KMS, ALB, RDS, SQS+DLQ, SNS, Lambda, DynamoDB, IAM, alarms (not applied)
 ```
 
 ---
@@ -376,29 +394,34 @@ All runtime settings are templated with non-secret defaults in [.env.example](.e
 
 ---
 
-## ☁️ AWS Deployment (Terraform)
+## ☁️ Zero-Cost AWS & LocalStack Architecture
 
-Sentinel provides production-ready AWS IaC in [infra/terraform/](infra/terraform/) and cost analysis in [infra/README.md](infra/README.md):
+Sentinel demonstrates real AWS engineering workflows (`boto3` clients, event-driven serverless pipelines, least-privilege IAM, and validated Terraform IaC) at **$0.00 cloud spend** (`Actual AWS Cloud Deployment Verified: NO`):
 
-- **Hardened Topology:** 2-AZ VPC, public ALB with TLS 1.3 HTTPS option (`certificate_arn`), customer-managed KMS encryption (RDS PostgreSQL 16, Secrets Manager, S3 postmortem archives, ECR images, CloudWatch Logs), separate least-privilege `ecs_agent_task` and `ecs_executor_task` IAM roles, private Fargate services + one-shot `db-migrate` task, and CloudWatch Alarms wired to SNS.
-- **Zero-Spend Safeguard:** Validate locally with Dockerized `hashicorp/terraform:1.9.8` (`fmt -check -recursive` + `validate`). `terraform apply` is never executed automatically.
+- **`LOCAL AWS EMULATION — NO AWS RESOURCES DEPLOYED`:** [sentinel_agent/aws/](sentinel_agent/aws/) drives real `boto3` operations against `localstack/localstack:4.4.0` (Amazon S3, SQS + DLQ, SNS fan-out, Python 3.12 AWS Lambda, DynamoDB + GSI, IAM `SimulatePrincipalPolicy`, and CloudWatch Logs/Metrics/Alarms), guarded by `AWS_ZERO_COST_LOCAL_ONLY=true`.
+- **`TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED`:** [infra/terraform/](infra/terraform/) defines encrypted VPC/ECS/RDS/ALB/S3/KMS plus event-driven SQS+DLQ, SNS, DynamoDB, Lambda ([events_and_serverless.tf](infra/terraform/events_and_serverless.tf)), IAM roles, and CloudWatch alarms — verified solely with `terraform fmt -check -recursive`, `terraform validate`, and [test_terraform_security.py](tests/security/test_terraform_security.py). **`terraform apply` is intentionally never executed.**
+- **Cloudflare Pages Free Static Portfolio:** Deploy [frontend/](frontend/) with `VITE_STATIC_DEMO=true` at **$0** using [CLOUDFLARE_PAGES_DEPLOYMENT.md](docs/deployment/CLOUDFLARE_PAGES_DEPLOYMENT.md).
+
+**Documentation Index:**
+- [AWS Architecture & Trust Boundaries](docs/architecture/AWS_ARCHITECTURE.md) · [AWS Integration & LocalStack Guide](docs/deployment/AWS_INTEGRATION_GUIDE.md) · [Honest AWS Test Report](docs/deployment/AWS_INTEGRATION_TEST_REPORT.md)
+- [Cloudflare Pages Free Deployment](docs/deployment/CLOUDFLARE_PAGES_DEPLOYMENT.md) · [Local Development Guide](docs/deployment/LOCAL_DEVELOPMENT_GUIDE.md) · [Interactive Demo Walkthrough](docs/deployment/DEMO_WALKTHROUGH.md) · [Infrastructure Cost Breakdown](infra/README.md)
 
 ---
 
 ## 🔐 Security & Verification Matrix
 
-See [SECURITY.md](SECURITY.md) for security invariants and vulnerability disclosure instructions.
+See [SECURITY.md](SECURITY.md) for security invariants, `DEMO_MODE` fail-closed controls, and vulnerability disclosure instructions.
 
 | Capability | Status | Observed Verification | Notes |
 | --- | --- | --- | --- |
-| **Core Telemetry, MCP, ReAct Agent, HITL** | Implemented & Verified | 53 unit/contract/security/load tests (`86.99%` cov), 8/8 CI gates, UI tests | Runs offline via `mock_replay`; Ollama tested locally |
-| **Phase 1: Worktree Remediation Engine** | Implemented & Verified | Disposable Git clone + isolated pytest validation across all 5 types | Hash-verified before approval |
-| **Phase 2: GitHub Draft PR Automation** | Implemented & Mock-Tested | Local bare Git repo + `respx` GitHub REST mock | Live GitHub push requires repo token/App creds |
-| **Phase 3: Slack & PagerDuty** | Implemented & Mock-Tested | `respx` retry/idempotency + HMAC webhook verification | Live alerts require Slack/PagerDuty secrets |
-| **Phase 4: Remediation Executor** | Implemented & Verified | Standalone service `:8104`; tamper/replay/expired/bypass tests passed | Defaults to safe `EXECUTOR_DRY_RUN=true` |
-| **Phase 5 & 6: Postmortems & Benchmarks** | Implemented & Verified | Markdown + multi-page PDF 1.4 exports; 10-scenario scorecard | External LLMs marked `NOT_RUN` unless enabled |
-| **Phase 7: AWS Terraform IaC** | Implemented & Validated | `terraform fmt -check -recursive` and `validate` passed | `terraform apply` intentionally withheld |
-| **Phase 8: 6-Tab React Dashboard** | Implemented & Verified | `tsc --noEmit`, `App.test.tsx`, `Sentinel2.test.tsx`, `vite build` | Proxies `/api/sentinel` and `/api/executor` |
+| **Core Telemetry, MCP, ReAct Agent, HITL** | Implemented & Verified | `67/67` unit/contract/security/load tests (`86.16%` cov), `8/8` eval gates | Runs offline via `mock_replay`; Ollama tested locally |
+| **Zero-Cost AWS (`boto3` + LocalStack CE)** | Emulated & Verified | `10/10` live Compose+LocalStack+E2E tests; `5`-container minimal probes | **Actual AWS Cloud Deployment Verified: NO** |
+| **Worktree Remediation Engine (Py + TS)** | Implemented & Verified | Disposable Git clone + isolated pytest/Node test validation | Hash-verified before approval |
+| **GitHub Draft PR, Slack & PagerDuty** | Implemented & Mock-Tested | Local bare Git repo + `respx` REST mock & HMAC signature checks | Live webhooks require optional external tokens |
+| **Remediation Executor (`:8104`) & `DEMO_MODE`** | Implemented & Verified | Tamper/replay/expired/bypass tests + Nginx `403` + `401` fail-closed | Defaults to safe `EXECUTOR_DRY_RUN=true` |
+| **Postmortems & Benchmarks** | Implemented & Verified | Markdown + PDF 1.4 exports; `8/8` eval gates (`302.9 ms` p95); `10`-scenario bench | External LLMs marked `NOT_RUN` unless enabled |
+| **AWS Terraform IaC (`infra/terraform/`)** | Implemented & Validated | `terraform:1.9.8` `fmt`/`validate` + `test_terraform_security.py` passed | `terraform apply` intentionally withheld |
+| **7-Tab React Dashboard + Static Mode** | Implemented & Verified | `tsc --noEmit`, `3/3` Vitest files, `VITE_STATIC_DEMO=true` build (`0` secrets) | Cloudflare Pages Free ready |
 
 ---
 

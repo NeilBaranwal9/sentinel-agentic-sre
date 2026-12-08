@@ -32,3 +32,9 @@ Sentinel is built around defense-in-depth for autonomous AI agents operating on 
    - Public ALB ingress enforces HTTPS TLS 1.3 (`ELBSecurityPolicy-TLS13-1-2-2021-06`) when `certificate_arn` is provided and never exposes database or executor ports publicly.
    - Least-privilege IAM separates `ecs_agent_task` from `ecs_executor_task` and enforces `aws:SourceAccount` and `aws:SourceArn` confused-deputy conditions.
    - RDS PostgreSQL stays private with encrypted `gp3` storage (`publicly_accessible = false`).
+
+5. **Public `DEMO_MODE` & Zero-Cost LocalStack Safeguards**:
+   - When `DEMO_MODE=true` is enabled for public portfolio demonstrations, mutation routes (`/execution/*`, `/incidents/*/approve`, `/incidents/*/reject`, `/incidents/*/remediate`, `/webhooks/test-failure`, `/webhooks/alertmanager`, `/incidents/simulate`, `/aws/bootstrap`, and custom un-allowlisted `/aws/pipeline/run` or `/aws/lambda/invoke` payloads) fail closed with HTTP `401` (when `OPERATOR_AUTH_TOKEN` is configured) or HTTP `403` (when unset), allowing only read-only inspection and curated predefined demo replays.
+   - `sentinel_agent/aws/client_factory.py` enforces `AWS_ZERO_COST_LOCAL_ONLY=true` by default, rejecting any `*.amazonaws.com` endpoint resolution with `ZeroCostAWSViolationError` so tests and demos never call live billable AWS APIs.
+   - LocalStack Community Edition (`localstack/localstack:4.4.0`) is bound strictly to `127.0.0.1:4566:4566` in Docker Compose and never exposed behind Nginx or Cloudflare Pages.
+   - Static Cloudflare Pages builds (`VITE_STATIC_DEMO=true` or unreachable backend fallback) embed only pre-sanitized demonstration fixtures with zero secrets, API tokens, or credentials.

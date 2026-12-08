@@ -265,6 +265,21 @@ services:
       MCP_TOOL_TIMEOUT_SECONDS: ${MCP_UPSTREAM_TIMEOUT_SECONDS:-10.0}
       JAEGER_UI_BASE_URL: http://localhost:16686
       EVAL_REPORT_PATH: /app/evals/results/latest_report.json
+      AWS_INTEGRATION_ENABLED: ${AWS_INTEGRATION_ENABLED:-true}
+      AWS_ZERO_COST_LOCAL_ONLY: ${AWS_ZERO_COST_LOCAL_ONLY:-true}
+      AWS_ENDPOINT_URL: ${AWS_ENDPOINT_URL:-http://localstack:4566}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-test}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-test}
+      AWS_S3_BUCKET: ${AWS_S3_BUCKET:-sentinel-incidents-local}
+      AWS_SQS_QUEUE_NAME: ${AWS_SQS_QUEUE_NAME:-sentinel-incident-queue}
+      AWS_SQS_DLQ_NAME: ${AWS_SQS_DLQ_NAME:-sentinel-incident-dlq}
+      AWS_SNS_TOPIC_NAME: ${AWS_SNS_TOPIC_NAME:-sentinel-incident-alerts}
+      AWS_DYNAMODB_TABLE_NAME: ${AWS_DYNAMODB_TABLE_NAME:-sentinel-incidents}
+      AWS_LAMBDA_FUNCTION_NAME: ${AWS_LAMBDA_FUNCTION_NAME:-sentinel-incident-normalizer}
+      AWS_CW_LOG_GROUP: ${AWS_CW_LOG_GROUP:-/sentinel/incidents}
+      DEMO_MODE: ${DEMO_MODE:-false}
+      OPERATOR_AUTH_REQUIRED: ${OPERATOR_AUTH_REQUIRED:-false}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -277,6 +292,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      localstack-init:
+        condition: service_completed_successfully
       mcp-prometheus:
         condition: service_healthy
       mcp-otel:
@@ -347,3 +364,52 @@ services:
       timeout: 3s
       retries: 10
       start_period: 5s
+
+  localstack:
+    image: localstack/localstack:4.4.0
+    container_name: sentinel-localstack
+    environment:
+      SERVICES: s3,sqs,sns,lambda,dynamodb,iam,logs,cloudwatch,sts
+      DEBUG: "0"
+      DOCKER_HOST: unix:///var/run/docker.sock
+      LAMBDA_DOCKER_NETWORK: ${COMPOSE_PROJECT_NAME:-sentinel}_sentinel-net
+    ports:
+      # Bound to localhost only so LocalStack admin endpoints are never exposed remotely
+      - "127.0.0.1:4566:4566"
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock"
+    networks:
+      - sentinel-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:4566/_localstack/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  localstack-init:
+    build:
+      context: .
+      dockerfile: sentinel_agent/Dockerfile
+    container_name: sentinel-localstack-init
+    command: ["python", "-m", "sentinel_agent.aws.bootstrap_cli"]
+    environment:
+      AWS_INTEGRATION_ENABLED: "true"
+      AWS_ZERO_COST_LOCAL_ONLY: "true"
+      AWS_ENDPOINT_URL: http://localstack:4566
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-test}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-test}
+      AWS_S3_BUCKET: ${AWS_S3_BUCKET:-sentinel-incidents-local}
+      AWS_SQS_QUEUE_NAME: ${AWS_SQS_QUEUE_NAME:-sentinel-incident-queue}
+      AWS_SQS_DLQ_NAME: ${AWS_SQS_DLQ_NAME:-sentinel-incident-dlq}
+      AWS_SNS_TOPIC_NAME: ${AWS_SNS_TOPIC_NAME:-sentinel-incident-alerts}
+      AWS_DYNAMODB_TABLE_NAME: ${AWS_DYNAMODB_TABLE_NAME:-sentinel-incidents}
+      AWS_LAMBDA_FUNCTION_NAME: ${AWS_LAMBDA_FUNCTION_NAME:-sentinel-incident-normalizer}
+      AWS_CW_LOG_GROUP: ${AWS_CW_LOG_GROUP:-/sentinel/incidents}
+    networks:
+      - sentinel-net
+    depends_on:
+      localstack:
+        condition: service_healthy
+    restart: "no"

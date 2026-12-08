@@ -1,0 +1,49 @@
+# Sentinel — Zero-Cost AWS Integration & Verification Report
+
+> **NON-NEGOTIABLE COST & CLOUD STATUS VERDICT**
+>
+> - **Actual AWS Cloud Deployment Verified:** **NO**
+> - **Cloud Infrastructure Spend:** **\$0.00** (no AWS accounts accessed, no `terraform apply`, no `cdk deploy`, no CloudFormation stacks, no billed AWS resources provisioned)
+> - **Runtime Emulation Mode:** `LOCAL AWS EMULATION — NO AWS RESOURCES DEPLOYED` (`localstack/localstack:4.4.0` Community Edition, offline `botocore.stub.Stubber`)
+> - **IaC Status:** `TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED` (`terraform fmt -check -recursive`, `terraform validate`, and security policy assertions)
+
+---
+
+## 1. Per-Service Verification & Compatibility Matrix
+
+Every AWS service integration in `sentinel_agent/aws/` executes real `boto3` (`1.44.19`) / `botocore` calls guarded by `AWS_ZERO_COST_LOCAL_ONLY=true` (`ZeroCostAWSViolationError` blocks any `*.amazonaws.com` endpoint resolution by default).
+
+| AWS Service | Botocore APIs Exercised | Implementation | LocalStack `4.4.0` Status & Limitations | Terraform Coverage | Actual AWS Cloud Deployment Verified |
+| --- | --- | --- | --- | --- | --- |
+| **Amazon S3** | `CreateBucket`, `PutPublicAccessBlock`, `PutBucketPolicy`, `PutBucketLifecycleConfiguration`, `PutObject`, `GetObject`, `ListObjectsV2`, `GetPublicAccessBlock`, `GetBucketPolicy`, `GetBucketLifecycleConfiguration` | [s3_store.py](../../sentinel_agent/aws/s3_store.py) | **PASS (Emulated)** — Buckets, objects, public-access block, TLS-only policy & lifecycle JSON execute natively; runtime bucket-policy enforcement requires `ENFORCE_IAM=1` or real AWS. | [storage.tf](../../infra/terraform/storage.tf) | **NO** |
+| **Amazon SQS (+ DLQ)** | `CreateQueue`, `GetQueueUrl`, `GetQueueAttributes`, `SetQueueAttributes`, `SendMessage`, `ReceiveMessage`, `ChangeMessageVisibility`, `DeleteMessage` | [sqs_pipeline.py](../../sentinel_agent/aws/sqs_pipeline.py) | **PASS (Emulated)** — Main queue + dead-letter queue (`maxReceiveCount=3`) redrive tested cleanly end-to-end with visibility reset poison-pill simulation. | [events_and_serverless.tf](../../infra/terraform/events_and_serverless.tf) | **NO** |
+| **Amazon SNS** | `CreateTopic`, `Subscribe` (`protocol="sqs"`, `RawMessageDelivery="true"`), `ListSubscriptionsByTopic`, `Publish` | [sns_publisher.py](../../sentinel_agent/aws/sns_publisher.py) | **PASS (Emulated)** — Topic creation and `SNS -> SQS` fan-out execute locally; external SMS/email SMTP delivery is excluded under the zero-cost constraint. | [events_and_serverless.tf](../../infra/terraform/events_and_serverless.tf), [monitoring.tf](../../infra/terraform/monitoring.tf) | **NO** |
+| **AWS Lambda (`python3.12`)** | `CreateFunction`, `GetFunction`, `UpdateFunctionCode`, `Invoke`, `function_active_v2` waiter | [lambda_normalizer.py](../../sentinel_agent/aws/lambda_normalizer.py), [lambda_manager.py](../../sentinel_agent/aws/lambda_manager.py) | **PASS (Emulated in Docker)** — Real zipped Python 3.12 deployment ([lambda_normalizer.zip](../../infra/terraform/artifacts/lambda_normalizer.zip)) runs via LocalStack Docker socket mount and exercises both normalized events and unhandled error paths. | [events_and_serverless.tf](../../infra/terraform/events_and_serverless.tf) | **NO** |
+| **Amazon DynamoDB (+ GSI)** | `CreateTable` (`by-service-updated` GSI, `PAY_PER_REQUEST`), `DescribeTable`, `PutItem`, `GetItem`, `UpdateItem`, `Query`, `Scan` | [dynamodb_store.py](../../sentinel_agent/aws/dynamodb_store.py) | **PASS (Emulated)** — Partition key + `by-service-updated` GSI queries and Decimal conversions execute against DynamoDB Local; CMK KMS rest encryption & PITR are configured in Terraform only. | [events_and_serverless.tf](../../infra/terraform/events_and_serverless.tf) | **NO** |
+| **AWS IAM** | `CreateRole`, `GetRole`, `UpdateAssumeRolePolicy`, `PutRolePolicy`, `SimulatePrincipalPolicy` | [iam_audit.py](../../sentinel_agent/aws/iam_audit.py) | **PASS (Emulated + Statically Audited)** — Creates 3 role-separated least-privilege roles (`sentinel-investigation-role`, `sentinel-storage-role`, `sentinel-remediation-role`), validates no wildcards/`NotAction`, and runs `SimulatePrincipalPolicy` returning `allowed`/`explicitDeny`; live API enforcement requires Pro/AWS `ENFORCE_IAM=1`. | [iam.tf](../../infra/terraform/iam.tf), [events_and_serverless.tf](../../infra/terraform/events_and_serverless.tf) | **NO** |
+| **Amazon CloudWatch Logs, Metrics & Alarms** | `CreateLogGroup`, `CreateLogStream`, `PutLogEvents`, `GetLogEvents`, `PutMetricData`, `ListMetrics`, `PutMetricAlarm`, `DescribeAlarms`, `SetAlarmState` | [cloudwatch_client.py](../../sentinel_agent/aws/cloudwatch_client.py) | **PASS (Emulated)** — Uses an isolated `botocore.session.Session` forcing `protocols=["query"]` so `botocore==1.44.19` communicates cleanly with `localstack:4.4.0`. Alarm transitions are synchronized via `SetAlarmState` because Community does not evaluate metric-math alarms on a continuous background loop. | [monitoring.tf](../../infra/terraform/monitoring.tf), [events_and_serverless.tf](../../infra/terraform/events_and_serverless.tf) | **NO** |
+| **ECS Fargate, ALB, RDS, KMS, Secrets Manager, CloudFront** | N/A (IaC validated only) | [infra/terraform/](../../infra/terraform/) | **Terraform Only** — Not emulated in LocalStack Community Edition; validated offline with `terraform fmt`, `terraform validate`, and security tests (`Actual AWS Cloud Deployment Verified: NO`). | [ecs.tf](../../infra/terraform/ecs.tf), [network.tf](../../infra/terraform/network.tf), [secrets.tf](../../infra/terraform/secrets.tf), [main.tf](../../infra/terraform/main.tf) | **NO** |
+
+---
+
+## 2. Post-Edit Verification Results
+
+All checks below ran directly after the final code edit on December 8, 2026:
+
+| Suite / Command | Scope | Result | Measured Details |
+| --- | --- | --- | --- |
+| **Static Quality & Typing** | `.` (`ruff format --check .`, `ruff check .`, `mypy --no-incremental sentinel_agent remediation_executor mcp_servers services evals`) | **PASS** | `124` Python files formatted; `0` Ruff violations; `0` Mypy issues across `77` source files |
+| **Python CI + Coverage Suite** | `pytest tests/unit tests/contract tests/security tests/load --cov=... --cov-fail-under=85` | **PASS** | **`67/67` passed**, **`86.16%` line coverage** (`>= 85%` gate met), including 7 AWS unit/Stubber/route/DEMO_MODE tests and Terraform security checks |
+| **Eval Harness & CI Gates** | `python -m evals.harness --mode in_process && python -m evals.check_gates` | **PASS** | **`8/8` scenarios passed** (`diagnostic_accuracy: 100.00%`, `grounding_score: 100.00%`, `fix_quality_score: 100.00%`, `security_injection_pass_rate: 100.00%`, `p95_latency_ms: 302.9 ms`, `mean_cost_usd: $0.002783`) |
+| **Terraform Validation (`1.9.8`)** | `docker run ... hashicorp/terraform:1.9.8 fmt -check -recursive && validate` | **PASS** | `fmt` exit `0`, `Success! The configuration is valid.` (`validate` exit `0`), `test_terraform_security.py` passed (`0` real AWS calls) |
+| **Full Compose + LocalStack + Chaos E2E** | `docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build --wait` -> `pytest tests/integration/test_localstack_aws.py tests/integration/test_docker_stack.py tests/e2e/test_fault_scenarios.py` | **PASS** | **`10/10` passed in `119.31s`**: live 7-step AWS pipeline (`SQS -> Lambda -> DynamoDB -> SNS -> S3 -> CloudWatch`), S3 policy/lifecycle, SQS DLQ redrive, IAM `SimulatePrincipalPolicy`, OTel/Prometheus/Jaeger MCP checks, and all 6 live chaos faults |
+| **Minimal 5-Container `DEMO_MODE` Probes** | `docker compose -f docker-compose.minimal.yml up -d --build --wait` -> live HTTP probes via `http://127.0.0.1:3000/api/sentinel` | **PASS** | `REACHABLE=True` (`LocalStack 4.4.0`), `STEPS=7` (`aws-pipe-*`), `S3_OBJECTS=2`, `SQS_RED=True`, `SNS_SUBS=1`, `DDB_ITEMS=2`, `IAM_ROLES=3 IAM_VALID=True`, `CW_LOGS=2 CW_METRICS=2 CW_ALARMS=1`, `DEMO_TRIGGER_STATUS=202`, `NGINX_EXECUTOR_STATUS=403`, unauthenticated `/aws/bootstrap` blocked with `401` |
+| **Frontend & Cloudflare Pages Static Bundle** | `npx tsc --noEmit && npm test -- --run && VITE_STATIC_DEMO=true npm run build` | **PASS** | `tsc` exit `0`, **`3/3` Vitest test files passed** (`AwsArchitectureTab`, `App`, `Sentinel2`), Vite production bundle built cleanly (`276.84 kB` JS) with **0 secret pattern matches** |
+
+---
+
+## 3. Environment & Protocol Notes Discovered During Verification
+
+1. **LocalStack Image Pin (`4.4.0`):** `localstack/localstack:4.4.0` is pinned in [docker-compose.yml](../../docker-compose.yml) and [docker-compose.minimal.yml](../../docker-compose.minimal.yml) because newer `localstack/localstack:latest` releases require a commercial `LOCALSTACK_AUTH_TOKEN`. Pinning `4.4.0` guarantees 100% unauthenticated zero-cost local execution.
+2. **Botocore `>= 1.42` CloudWatch Protocol Adaptation:** Recent `botocore` (`1.44.19`) defaults CloudWatch requests to `smithy-rpc-v2-cbor`/`json`, which `localstack:4.4.0` rejects (`Missing Action in request for query-protocol service`). [client_factory.py](../../sentinel_agent/aws/client_factory.py) isolates a dedicated `botocore.session.Session` forcing `protocols = ["query"]` on `cloudwatch`, making `PutMetricData`, `PutMetricAlarm`, `DescribeAlarms`, `ListMetrics`, and `SetAlarmState` succeed natively against both LocalStack and standard AWS query endpoints.
+3. **Host Networking & Proxy Port Hygiene:** LocalStack `:4566` binds exclusively to `127.0.0.1:4566:4566` on the host and is never exposed through [frontend/nginx.conf](../../frontend/nginx.conf) or Cloudflare Pages. On Windows hosts where `localhost` resolves `::1` first or another desktop service binds IPv4 `:8000`, access the Sentinel UI/API reliably via `http://127.0.0.1:3000` (`http://127.0.0.1:3000/api/sentinel/*`).
