@@ -1,15 +1,19 @@
 locals {
-  ecr_services = toset([
+  core_ecr_services     = ["sentinel-ui", "sentinel-agent"]
+  executor_ecr_services = var.deploy_private_executor ? ["remediation-executor"] : []
+  sandbox_ecr_services = var.deploy_sandbox_services ? [
     "api-gateway",
     "order-service",
     "inventory-service",
     "mcp-prometheus",
     "mcp-otel",
     "mcp-repo",
-    "sentinel-agent",
-    "remediation-executor",
-    "sentinel-ui",
-  ])
+  ] : []
+  ecr_services = toset(concat(
+    local.core_ecr_services,
+    local.executor_ecr_services,
+    local.sandbox_ecr_services,
+  ))
 }
 
 resource "aws_ecr_repository" "services" {

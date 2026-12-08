@@ -6,14 +6,19 @@ on:
       environment:
         description: "Target deployment environment"
         required: true
-        default: "dev"
+        default: "prod"
         type: choice
         options:
           - dev
           - staging
           - prod
-      apply:
-        description: "Apply Terraform changes (false runs plan only)"
+      deploy_sandbox_services:
+        description: "Also build and roll out optional sandbox/MCP container images"
+        required: true
+        default: false
+        type: boolean
+      deploy_images:
+        description: "Push immutable SHA images to ECR and roll ECS services (false runs validation only)"
         required: true
         default: false
         type: boolean
@@ -26,12 +31,22 @@ env:
   AWS_REGION: us-east-1
 
 jobs:
-  validate-and-build-ecr:
-    name: Validate Terraform & Build ECR Images
+  validate-and-deploy:
+    name: Validate Terraform & Roll Out Sentinel Images
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Terraform Security Policy & Public Demo Guard Tests
+        run: |
+          pip install -e ".[dev]"
+          pytest tests/security/test_terraform_security.py tests/security/test_demo_and_production_security.py -v
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
@@ -46,55 +61,94 @@ jobs:
           terraform validate
 
       - name: Configure AWS Credentials via GitHub OIDC
-        if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' }}
+        if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' && inputs.deploy_images == true }}
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Login to Amazon ECR & Push Immutable SHA Images
-        if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' && inputs.apply == true }}
+      - name: Login to Amazon ECR
+        if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' && inputs.deploy_images == true }}
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build and Push Sentinel Service Images
-        if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' && inputs.apply == true }}
+      - name: Build, Push Immutable SHA Images & Roll ECS Services
+        if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' && inputs.deploy_images == true }}
         env:
           REGISTRY: ${{ steps.ecr-login.outputs.registry }}
           IMAGE_TAG: sha-${{ github.sha }}
           ENV_NAME: ${{ inputs.environment }}
+          DEPLOY_SANDBOX: ${{ inputs.deploy_sandbox_services }}
+          CLUSTER_NAME: sentinel-${{ inputs.environment }}-cluster
         run: |
+          set -euo pipefail
           declare -A DOCKERFILES=(
-            ["api-gateway"]="services/api_gateway/Dockerfile"
-            ["order-service"]="services/order_service/Dockerfile"
-            ["inventory-service"]="services/inventory_service/Dockerfile"
-            ["mcp-prometheus"]="mcp_servers/prometheus_mcp/Dockerfile"
-            ["mcp-otel"]="mcp_servers/otel_mcp/Dockerfile"
-            ["mcp-repo"]="mcp_servers/repo_mcp/Dockerfile"
             ["sentinel-agent"]="sentinel_agent/Dockerfile"
-            ["remediation-executor"]="remediation_executor/Dockerfile"
             ["sentinel-ui"]="frontend/Dockerfile"
           )
+          if [ "${DEPLOY_SANDBOX}" = "true" ]; then
+            DOCKERFILES["api-gateway"]="services/api_gateway/Dockerfile"
+            DOCKERFILES["order-service"]="services/order_service/Dockerfile"
+            DOCKERFILES["inventory-service"]="services/inventory_service/Dockerfile"
+            DOCKERFILES["mcp-prometheus"]="mcp_servers/prometheus_mcp/Dockerfile"
+            DOCKERFILES["mcp-otel"]="mcp_servers/otel_mcp/Dockerfile"
+            DOCKERFILES["mcp-repo"]="mcp_servers/repo_mcp/Dockerfile"
+          fi
+
           for svc in "${!DOCKERFILES[@]}"; do
             repo="$REGISTRY/sentinel-${ENV_NAME}/${svc}"
+            aws ecr describe-repositories --repository-names "sentinel-${ENV_NAME}/${svc}" >/dev/null
             docker build -t "${repo}:${IMAGE_TAG}" -f "${DOCKERFILES[$svc]}" .
             docker push "${repo}:${IMAGE_TAG}"
           done
 
-      - name: Terraform Plan / Apply (Gated by Environment Approval)
-        if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' }}
-        working-directory: infra/terraform
-        env:
-          TF_VAR_environment: ${{ inputs.environment }}
-          TF_VAR_image_tag: sha-${{ github.sha }}
-        run: |
-          terraform init
-          terraform plan -out=tfplan
-          if [ "${{ inputs.apply }}" = "true" ]; then
-            terraform apply -auto-approve tfplan
-            SUBNETS=$(terraform output -json private_subnet_ids | python3 -c "import json,sys; print(','.join(json.load(sys.stdin)))")
-            SG_ID=$(terraform output -raw ecs_tasks_security_group_id)
-            CLUSTER=$(terraform output -raw ecs_cluster_name)
-            MIGRATE_TD=$(terraform output -raw db_migrate_task_definition_arn)
-            aws ecs run-task --cluster "${CLUSTER}" --task-definition "${MIGRATE_TD}" --launch-type FARGATE --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${SG_ID}],assignPublicIp=DISABLED}"
+          # Run idempotent DB migrations using the new sentinel-agent image revision
+          MIGRATE_TD_JSON=$(aws ecs describe-task-definition \
+            --task-definition "sentinel-${ENV_NAME}-db-migrate" \
+            --query 'taskDefinition' \
+            --output json | python3 -c "
+          import json, sys
+          td = json.load(sys.stdin)
+          for k in ('taskDefinitionArn','revision','status','requiresAttributes','compatibilities','registeredAt','registeredBy','deregisteredAt'):
+              td.pop(k, None)
+          td['containerDefinitions'][0]['image'] = sys.argv[1]
+          print(json.dumps(td))
+          " "${REGISTRY}/sentinel-${ENV_NAME}/sentinel-agent:${IMAGE_TAG}")
+          NEW_MIGRATE_ARN=$(aws ecs register-task-definition --cli-input-json "${MIGRATE_TD_JSON}" --query 'taskDefinition.taskDefinitionArn' --output text)
+
+          NET_CFG=$(aws ecs describe-services \
+            --cluster "${CLUSTER_NAME}" \
+            --services "sentinel-${ENV_NAME}-sentinel-agent" \
+            --query 'services[0].networkConfiguration.awsvpcConfiguration' \
+            --output json | python3 -c "
+          import json, sys
+          nc = json.load(sys.stdin)
+          subnets = ','.join(nc['subnets'])
+          sgs = ','.join(nc['securityGroups'])
+          print(f'awsvpcConfiguration={{subnets=[{subnets}],securityGroups=[{sgs}],assignPublicIp=DISABLED}}')
+          ")
+          TASK_ARN=$(aws ecs run-task --cluster "${CLUSTER_NAME}" --task-definition "${NEW_MIGRATE_ARN}" --launch-type FARGATE --network-configuration "${NET_CFG}" --query 'tasks[0].taskArn' --output text)
+          aws ecs wait tasks-stopped --cluster "${CLUSTER_NAME}" --tasks "${TASK_ARN}"
+          EXIT_CODE=$(aws ecs describe-tasks --cluster "${CLUSTER_NAME}" --tasks "${TASK_ARN}" --query 'tasks[0].containers[0].exitCode' --output text)
+          if [ "${EXIT_CODE}" != "0" ]; then
+            echo "Database migration task failed with exit code ${EXIT_CODE}"
+            exit 1
           fi
+
+          # Register new task definition revisions pointing to the immutable SHA tag and update services
+          for svc in "${!DOCKERFILES[@]}"; do
+            new_image="${REGISTRY}/sentinel-${ENV_NAME}/${svc}:${IMAGE_TAG}"
+            NEW_TD_JSON=$(aws ecs describe-task-definition \
+              --task-definition "sentinel-${ENV_NAME}-${svc}" \
+              --query 'taskDefinition' \
+              --output json | python3 -c "
+          import json, sys
+          td = json.load(sys.stdin)
+          for k in ('taskDefinitionArn','revision','status','requiresAttributes','compatibilities','registeredAt','registeredBy','deregisteredAt'):
+              td.pop(k, None)
+          td['containerDefinitions'][0]['image'] = sys.argv[1]
+          print(json.dumps(td))
+          " "${new_image}")
+            NEW_TD_ARN=$(aws ecs register-task-definition --cli-input-json "${NEW_TD_JSON}" --query 'taskDefinition.taskDefinitionArn' --output text)
+            aws ecs update-service --cluster "${CLUSTER_NAME}" --service "sentinel-${ENV_NAME}-${svc}" --task-definition "${NEW_TD_ARN}" >/dev/null
+          done

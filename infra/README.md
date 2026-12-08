@@ -1,23 +1,22 @@
 # Sentinel AWS Infrastructure Guide
 
-This directory contains production-aligned Terraform IaC to deploy **Sentinel** to AWS with strict least-privilege IAM, private networking, secret injection, and cost controls.
+> **`TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED`**
+> **Zero-Cost Guarantee:** Nothing in this repository provisions AWS resources, creates paid infrastructure, or executes `terraform apply` / `cdk deploy`. All runtime AWS testing runs strictly against local `localstack/localstack:4.4.0` (`₹0`).
 
-> **Important:** Nothing in this repository provisions AWS resources automatically. All infrastructure changes require explicit human action (`terraform apply` or a manually triggered GitHub Actions OIDC workflow with `apply=true`).
+This directory contains production-aligned Terraform IaC describing how **Sentinel** would deploy onto AWS with least-privilege IAM, private networking, secret injection, SQS/SNS eventing, DynamoDB, Lambda normalization, and cost controls.
 
 ## Architecture Overview (`infra/terraform/`)
 
 - **VPC & Segmentation (`network.tf`)**: 2-AZ VPC (`10.42.0.0/16`) with public subnets for the Application Load Balancer (`sentinel-*-alb`) and private subnets for ECS Fargate tasks and RDS PostgreSQL (`sentinel-*-pg`).
+- **CloudFront + ALB TLS Ingress (`ecs.tf`)**: Amazon CloudFront HTTPS edge distribution (`PriceClass_100`, `Managed-SecurityHeadersPolicy`) with `X-Sentinel-Origin-Verify` header validation + ALB `ELBSecurityPolicy-TLS13-1-2-2021-06` support.
+- **Event-Driven & Serverless Pipeline (`events_and_serverless.tf`)**: KMS-encrypted SQS main queue (`VisibilityTimeout=30s`) wired to a 14-day dead-letter queue (`maxReceiveCount=3`), SNS fan-out topic with scoped `aws:SourceArn` SQS policy, DynamoDB table (`sentinel-incidents`, `PAY_PER_REQUEST`, KMS CMK, PITR, `by-service-updated` GSI), packaged Python 3.12 Lambda (`artifacts/lambda_normalizer.zip`) with scoped least-privilege execution role, and CloudWatch DLQ metric alarm.
 - **Least-Privilege Security Groups (`network.tf`)**:
-  - `alb_sg`: HTTP (80, redirects to HTTPS when ACM cert configured) and HTTPS TLS 1.3 (443) ingress from `allowed_ingress_cidrs`, egress restricted to VPC CIDR.
-  - `ecs_tasks_sg`: Ingress from `alb_sg` on ports `3000-8001` plus internal service mesh traffic (`remediation-executor` port `8104` has zero ALB exposure).
+  - `alb_sg`: HTTP restricted to AWS CloudFront managed prefix list (`com.amazonaws.global.cloudfront.origin-facing`) when CloudFront default HTTPS fronts HTTP origins, plus direct HTTP/HTTPS rules when ACM certs are supplied.
+  - `ecs_tasks_sg`: Ingress strictly from `alb_sg` on ports `3000`/`8000` (optional `8001` when sandbox enabled); `remediation-executor` port `8104` has zero ALB exposure.
   - `rds_sg`: PostgreSQL port `5432` reachable strictly from `ecs_tasks_sg` (`publicly_accessible = false`).
-- **Immutable Container Registry (`ecr.tf`)**: Private ECR repositories per Sentinel service (including `remediation-executor`) configured with `IMMUTABLE` image tags, `scan_on_push = true`, AES-256 encryption, and automated lifecycle cleanup (expires untagged images after 7 days; keeps last 10 tagged builds).
-- **Secrets, KMS Encryption, Storage & Backups (`secrets.tf`, `storage.tf`, `monitoring.tf`)**: Customer-managed rotating KMS key (`aws_kms_key.sentinel`) encrypting RDS PostgreSQL 16 (7–14d backup retention, final snapshot in prod), Secrets Manager (`DATABASE_URL`, `EXECUTOR_SHARED_SECRET`, LLM keys, GitHub/Slack/PagerDuty creds), CloudWatch Logs, SNS alarms topic, and the private versioned S3 Postmortem bucket (public access blocked + TLS-only policy).
-- **IAM Least Privilege (`iam.tf`)**:
-  - **Execution Role (`ecs-execution-role`)**: Confused-deputy trust conditions (`aws:SourceAccount`, `aws:SourceArn`), scoped ECR pulls, CloudWatch Logs stream writes, `secretsmanager:GetSecretValue`, and `kms:Decrypt` strictly scoped to Sentinel resources.
-  - **Agent Role (`ecs-agent-task-role`)**: Scoped solely to CloudWatch `Sentinel/Observability` metrics and `s3:PutObject`/`s3:GetObject` under `postmortems/*`.
-  - **Executor Role (`ecs-executor-task-role`)**: Separate write-capable role scoped strictly to Sentinel ECS service `Describe*` and `UpdateService` on target services (`api-gateway`, `order-service`, `inventory-service`).
-- **Database Migrations & Health Checks (`ecs.tf`)**: Every Fargate task runs an explicit HTTP `/health` check with ECS deployment circuit-breaker rollback; `db-migrate` runs `python -m sentinel_agent.migrations` idempotently prior to rollout.
+- **Immutable Container Registry (`ecr.tf`)**: Private ECR repositories configured with `IMMUTABLE` image tags, `scan_on_push = true`, AES-256 encryption, and automated lifecycle cleanup.
+- **Secrets, KMS Encryption, Storage & Backups (`secrets.tf`, `storage.tf`, `monitoring.tf`)**: Customer-managed rotating KMS key encrypting RDS PostgreSQL 16, Secrets Manager secrets (`DATABASE_URL`, `OPERATOR_AUTH_TOKEN`, `SESSION_SIGNING_SECRET`, `EXECUTOR_SHARED_SECRET`, webhook secrets), CloudWatch Logs, SNS topics, SQS queues, DynamoDB, and the private versioned S3 Postmortem bucket (`aws:SecureTransport` enforced).
+- **IAM Least Privilege (`iam.tf`)**: Separate `ecs-execution-role`, `ecs-agent-task-role`, `ecs-executor-task-role`, and `github-deploy-role` (OIDC) enforcing `aws:SourceAccount` / `aws:SourceArn` conditions with zero wildcard `*` on `*` grants.
 
 ## Validate Locally (No AWS Account Changes)
 

@@ -3,8 +3,14 @@ data "aws_availability_zones" "available" {
 }
 
 locals {
-  name_prefix = "${var.project_name}-${var.environment}"
-  azs         = slice(data.aws_availability_zones.available.names, 0, 2)
+  name_prefix                = "${var.project_name}-${var.environment}"
+  azs                        = slice(data.aws_availability_zones.available.names, 0, 2)
+  use_cloudfront_http_origin = var.enable_cloudfront_https && var.acm_certificate_arn == "" && var.custom_domain_name == ""
+}
+
+data "aws_ec2_managed_prefix_list" "cloudfront_origin" {
+  count = local.use_cloudfront_http_origin ? 1 : 0
+  name  = "com.amazonaws.global.cloudfront.origin-facing"
 }
 
 resource "aws_vpc" "main" {
@@ -114,26 +120,43 @@ resource "aws_security_group" "alb" {
   description = "Security group for Sentinel public Application Load Balancer"
   vpc_id      = aws_vpc.main.id
 
-  ingress {
-    description = "HTTP ingress to Sentinel UI and APIs (redirects to HTTPS when ACM cert configured)"
-    from_port   = 80
-    to_port     = 80
-    protocol    = "tcp"
-    cidr_blocks = var.allowed_ingress_cidrs
+  dynamic "ingress" {
+    for_each = local.use_cloudfront_http_origin ? [1] : []
+    content {
+      description     = "HTTP ingress strictly from CloudFront origin-facing edge prefix list"
+      from_port       = 80
+      to_port         = 80
+      protocol        = "tcp"
+      prefix_list_ids = [data.aws_ec2_managed_prefix_list.cloudfront_origin[0].id]
+    }
   }
 
-  ingress {
-    description = "HTTPS TLS 1.3 ingress to Sentinel UI and APIs"
-    from_port   = 443
-    to_port     = 443
-    protocol    = "tcp"
-    cidr_blocks = var.allowed_ingress_cidrs
+  dynamic "ingress" {
+    for_each = local.use_cloudfront_http_origin ? [] : [1]
+    content {
+      description = "HTTP ingress to Sentinel UI and APIs (redirects to HTTPS when ACM cert configured)"
+      from_port   = 80
+      to_port     = 80
+      protocol    = "tcp"
+      cidr_blocks = var.allowed_ingress_cidrs
+    }
+  }
+
+  dynamic "ingress" {
+    for_each = local.use_cloudfront_http_origin ? [] : [1]
+    content {
+      description = "HTTPS TLS 1.3 ingress to Sentinel UI and APIs"
+      from_port   = 443
+      to_port     = 443
+      protocol    = "tcp"
+      cidr_blocks = var.allowed_ingress_cidrs
+    }
   }
 
   egress {
-    description = "Forward traffic strictly inside VPC"
+    description = "Forward traffic strictly inside VPC to ALB-routed service ports"
     from_port   = 3000
-    to_port     = 8105
+    to_port     = 8001
     protocol    = "tcp"
     cidr_blocks = [var.vpc_cidr]
   }
@@ -145,11 +168,30 @@ resource "aws_security_group" "ecs_tasks" {
   vpc_id      = aws_vpc.main.id
 
   ingress {
-    description     = "Traffic from ALB on UI, Sentinel Agent, and Gateway ports"
+    description     = "UI HTTP from ALB only"
     from_port       = 3000
-    to_port         = 8001
+    to_port         = 3000
     protocol        = "tcp"
     security_groups = [aws_security_group.alb.id]
+  }
+
+  ingress {
+    description     = "Sentinel Agent API from ALB only"
+    from_port       = 8000
+    to_port         = 8000
+    protocol        = "tcp"
+    security_groups = [aws_security_group.alb.id]
+  }
+
+  dynamic "ingress" {
+    for_each = var.deploy_sandbox_services ? [1] : []
+    content {
+      description     = "Optional Sandbox API Gateway from ALB"
+      from_port       = 8001
+      to_port         = 8001
+      protocol        = "tcp"
+      security_groups = [aws_security_group.alb.id]
+    }
   }
 
   ingress {

@@ -218,3 +218,117 @@ resource "aws_iam_role_policy" "ecs_executor_task_inline" {
   role   = aws_iam_role.ecs_executor_task.id
   policy = data.aws_iam_policy_document.ecs_executor_task_permissions.json
 }
+
+# GitHub Actions OIDC Provider & least-privilege deployment role (no static IAM access keys)
+resource "aws_iam_openid_connect_provider" "github" {
+  count           = var.enable_github_oidc && var.existing_github_oidc_provider_arn == "" ? 1 : 0
+  url             = "https://token.actions.githubusercontent.com"
+  client_id_list  = ["sts.amazonaws.com"]
+  thumbprint_list = ["6938fd4d98bab03faadb97b34396831e3780aea1", "1c58a3a8518e8759bf075b76b750d4f2df264fcd"]
+
+  tags = {
+    Name = "${local.name_prefix}-github-oidc"
+  }
+}
+
+locals {
+  github_oidc_arn = var.existing_github_oidc_provider_arn != "" ? var.existing_github_oidc_provider_arn : (
+    var.enable_github_oidc ? aws_iam_openid_connect_provider.github[0].arn : ""
+  )
+}
+
+data "aws_iam_policy_document" "github_oidc_assume_role" {
+  count = var.enable_github_oidc ? 1 : 0
+
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+
+    principals {
+      type        = "Federated"
+      identifiers = [local.github_oidc_arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringLike"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = ["repo:${var.github_repo}:*"]
+    }
+  }
+}
+
+resource "aws_iam_role" "github_deploy" {
+  count              = var.enable_github_oidc ? 1 : 0
+  name               = "${local.name_prefix}-github-deploy-role"
+  assume_role_policy = data.aws_iam_policy_document.github_oidc_assume_role[0].json
+
+  tags = {
+    Name = "${local.name_prefix}-github-deploy-role"
+  }
+}
+
+data "aws_iam_policy_document" "github_deploy_permissions" {
+  count = var.enable_github_oidc ? 1 : 0
+
+  statement {
+    sid       = "ECRLogin"
+    effect    = "Allow"
+    actions   = ["ecr:GetAuthorizationToken"]
+    resources = ["*"]
+  }
+
+  statement {
+    sid    = "ECRPushPullScoped"
+    effect = "Allow"
+    actions = [
+      "ecr:BatchCheckLayerAvailability",
+      "ecr:CompleteLayerUpload",
+      "ecr:GetDownloadUrlForLayer",
+      "ecr:BatchGetImage",
+      "ecr:InitiateLayerUpload",
+      "ecr:PutImage",
+      "ecr:UploadLayerPart",
+      "ecr:DescribeRepositories",
+    ]
+    resources = [for repo in aws_ecr_repository.services : repo.arn]
+  }
+
+  statement {
+    sid    = "ECSDeployAndMigrateScoped"
+    effect = "Allow"
+    actions = [
+      "ecs:DescribeServices",
+      "ecs:DescribeTasks",
+      "ecs:DescribeTaskDefinition",
+      "ecs:RegisterTaskDefinition",
+      "ecs:UpdateService",
+      "ecs:RunTask",
+    ]
+    resources = ["*"]
+  }
+
+  statement {
+    sid     = "ECSPassExecutionAndTaskRolesOnly"
+    effect  = "Allow"
+    actions = ["iam:PassRole"]
+    resources = [
+      aws_iam_role.ecs_execution.arn,
+      aws_iam_role.ecs_task.arn,
+      aws_iam_role.ecs_agent_task.arn,
+      aws_iam_role.ecs_executor_task.arn,
+    ]
+  }
+}
+
+resource "aws_iam_role_policy" "github_deploy_inline" {
+  count  = var.enable_github_oidc ? 1 : 0
+  name   = "${local.name_prefix}-github-deploy-policy"
+  role   = aws_iam_role.github_deploy[0].id
+  policy = data.aws_iam_policy_document.github_deploy_permissions[0].json
+}

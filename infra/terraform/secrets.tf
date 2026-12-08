@@ -62,6 +62,31 @@ resource "random_password" "executor_secret" {
   special = false
 }
 
+resource "random_password" "operator_auth_token" {
+  length  = 40
+  special = false
+}
+
+resource "random_password" "session_signing_secret" {
+  length  = 48
+  special = false
+}
+
+resource "random_password" "alertmanager_webhook_secret" {
+  length  = 40
+  special = false
+}
+
+resource "random_password" "test_failure_webhook_secret" {
+  length  = 40
+  special = false
+}
+
+resource "random_password" "cloudfront_origin_verify" {
+  length  = 40
+  special = false
+}
+
 resource "aws_db_subnet_group" "postgres" {
   name       = "${local.name_prefix}-db-subnets"
   subnet_ids = aws_subnet.private[*].id
@@ -87,7 +112,7 @@ resource "aws_db_instance" "postgres" {
   db_subnet_group_name            = aws_db_subnet_group.postgres.name
   vpc_security_group_ids          = [aws_security_group.rds.id]
   publicly_accessible             = false
-  multi_az                        = var.environment == "prod"
+  multi_az                        = var.db_multi_az
   backup_retention_period         = var.environment == "prod" ? 14 : 7
   copy_tags_to_snapshot           = true
   enabled_cloudwatch_logs_exports = ["postgresql"]
@@ -115,16 +140,20 @@ resource "aws_secretsmanager_secret" "app_secrets" {
 resource "aws_secretsmanager_secret_version" "app_secrets_initial" {
   secret_id = aws_secretsmanager_secret.app_secrets.id
   secret_string = jsonencode({
-    DATABASE_URL             = "postgresql+psycopg://sentinel:${random_password.db_password.result}@${aws_db_instance.postgres.address}:5432/sentinel"
-    EXECUTOR_SHARED_SECRET   = random_password.executor_secret.result
-    OPENAI_API_KEY           = ""
-    ANTHROPIC_API_KEY        = ""
-    GEMINI_API_KEY           = ""
-    GITHUB_TOKEN             = ""
-    SLACK_WEBHOOK_URL        = ""
-    SLACK_SIGNING_SECRET     = ""
-    PAGERDUTY_ROUTING_KEY    = ""
-    PAGERDUTY_WEBHOOK_SECRET = ""
+    DATABASE_URL                = "postgresql+psycopg://sentinel:${random_password.db_password.result}@${aws_db_instance.postgres.address}:5432/sentinel"
+    EXECUTOR_SHARED_SECRET      = random_password.executor_secret.result
+    OPERATOR_AUTH_TOKEN         = random_password.operator_auth_token.result
+    SESSION_SIGNING_SECRET      = random_password.session_signing_secret.result
+    ALERTMANAGER_WEBHOOK_SECRET = random_password.alertmanager_webhook_secret.result
+    TEST_FAILURE_WEBHOOK_SECRET = random_password.test_failure_webhook_secret.result
+    OPENAI_API_KEY              = ""
+    ANTHROPIC_API_KEY           = ""
+    GEMINI_API_KEY              = ""
+    GITHUB_TOKEN                = ""
+    SLACK_WEBHOOK_URL           = ""
+    SLACK_SIGNING_SECRET        = ""
+    PAGERDUTY_ROUTING_KEY       = ""
+    PAGERDUTY_WEBHOOK_SECRET    = ""
   })
 
   lifecycle {

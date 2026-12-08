@@ -20,6 +20,7 @@ def test_terraform_iam_network_encryption_and_public_exposure_guards(repo_root: 
         "storage.tf",
         "iam.tf",
         "ecs.tf",
+        "events_and_serverless.tf",
         "monitoring.tf",
         "outputs.tf",
     }.issubset(files.keys())
@@ -78,3 +79,17 @@ def test_terraform_iam_network_encryption_and_public_exposure_guards(repo_root: 
     assert "aws_cloudwatch_metric_alarm" in files["monitoring.tf"]
     assert "scan_on_push = true" in files["ecr.tf"]
     assert "IMMUTABLE" in files["ecr.tf"]
+
+    # 6. Event-driven SQS/DLQ, SNS fan-out, DynamoDB, and Lambda least-privilege checks
+    events = files["events_and_serverless.tf"]
+    assert "redrive_policy" in events
+    assert "kms_master_key_id                 = aws_kms_key.sentinel.arn" in events
+    assert "aws:SourceArn" in events
+    assert "aws:SourceAccount" in events
+    assert "point_in_time_recovery" in events
+    assert "aws_lambda_function" in events
+    assert not re.search(
+        r'actions\s*=\s*\[\s*"\*"\s*\][^\}]{0,200}resources\s*=\s*\[\s*"\*"\s*\]',
+        events,
+        re.S,
+    )
