@@ -23,12 +23,15 @@ RUN pip install --no-cache-dir \
     "PyYAML>=6.0,<7.0" \
     "PyJWT>=2.9.0,<3.0.0" \
     "cryptography>=43.0.0" \
+    "boto3>=1.35.0,<2.0.0" \
     "pytest>=8.3.0,<9.0.0"
 
 COPY sentinel_agent /app/sentinel_agent
 COPY mcp_servers/__init__.py /app/mcp_servers/__init__.py
 COPY mcp_servers/common /app/mcp_servers/common
 COPY remediation_executor /app/remediation_executor
+COPY evals/results /app/evals/results
+COPY runbooks /app/runbooks
 RUN mkdir -p /app/evals/results /tmp/sentinel_postmortems /tmp/sentinel_worktrees \
     && chown -R appuser:appuser /app /tmp \
     && su - appuser -c "git config --global --add safe.directory '*'"
