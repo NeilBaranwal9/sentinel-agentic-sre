@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import uuid
@@ -11,18 +12,25 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from sentinel_agent.agent import SentinelAgent
+from sentinel_agent.aws import LocalStackAWSOrchestrator
 from sentinel_agent.config import Settings
 from sentinel_agent.dedup import AlertDeduplicator, extract_alert_identity
+from sentinel_agent.demo import (
+    list_demo_scenarios,
+    seed_demo_incidents,
+    simulate_demo_investigation,
+)
 from sentinel_agent.integrations import NotificationService, build_github_client
 from sentinel_agent.llm_provider import LLMProvider
 from sentinel_agent.mcp_client import MCPManagerFactory
 from sentinel_agent.postmortems import PostmortemGenerator
 from sentinel_agent.remediation import RemediationEngine
+from sentinel_agent.routes_aws import build_aws_router
 from sentinel_agent.routes_execution import build_execution_router
 from sentinel_agent.routes_integrations import build_integrations_router
 from sentinel_agent.routes_postmortems import build_postmortems_router
@@ -30,13 +38,28 @@ from sentinel_agent.schemas import (
     AlertmanagerWebhookPayload,
     ApprovalDecisionRequest,
     AuditEvent,
+    AuthLoginRequest,
+    AuthSessionStatus,
+    DemoScenarioSpec,
     IncidentDetailResponse,
     IncidentRecord,
     IncidentSummary,
+    PostmortemRecord,
     RemediationDecisionRequest,
     RemediationProposal,
     RemediationRequest,
     RunnerFailureWebhookPayload,
+)
+from sentinel_agent.security import (
+    OPERATOR_COOKIE_NAME,
+    ApiPrefixMiddleware,
+    RequestSizeLimitMiddleware,
+    SecurityAndRateLimitMiddleware,
+    log_structured_audit,
+    require_operator,
+    resolve_operator_identity,
+    sign_operator_session_cookie,
+    verify_webhook_secret_or_hmac,
 )
 from sentinel_agent.store import EventBroker, IncidentStore
 
@@ -74,6 +97,7 @@ def create_app(
     postmortem_generator = PostmortemGenerator(export_dir=Path(cfg.postmortem_export_dir))
     github_client = build_github_client(cfg)
     notifications = NotificationService(settings=cfg, store=store)
+    aws_orchestrator = LocalStackAWSOrchestrator(cfg)
     agent = SentinelAgent(
         settings=cfg,
         store=store,
@@ -82,14 +106,17 @@ def create_app(
         mcp_factory=mcp_factory,
     )
     active_tasks: set[asyncio.Task[IncidentRecord]] = set()
+    demo_tasks: set[asyncio.Task[Any]] = set()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if cfg.demo_mode:
+            seed_demo_incidents(store)
         yield
-        for task in list(active_tasks):
+        for task in [*active_tasks, *demo_tasks]:
             if not task.done():
                 task.cancel()
-        for task in list(active_tasks):
+        for task in [*active_tasks, *demo_tasks]:
             with suppress(BaseException):
                 await task
         store.dispose()
@@ -98,24 +125,51 @@ def create_app(
         title="Sentinel Incident Response Agent",
         version="0.1.0",
         lifespan=lifespan,
+        docs_url=None if cfg.environment == "prod" else "/docs",
+        redoc_url=None if cfg.environment == "prod" else "/redoc",
+        openapi_url=None if cfg.environment == "prod" else "/openapi.json",
+    )
+    app.add_middleware(
+        SecurityAndRateLimitMiddleware,
+        general_limit_per_min=cfg.rate_limit_requests_per_minute,
+        demo_trigger_limit_per_min=cfg.demo_trigger_rate_limit_per_minute,
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=cfg.parsed_cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=[
+            "Content-Type",
+            "Authorization",
+            "X-Sentinel-Signature",
+            "X-Webhook-Secret",
+        ],
     )
+    app.add_middleware(ApiPrefixMiddleware, prefix="/api/sentinel")
+    app.add_middleware(RequestSizeLimitMiddleware, max_body_bytes=cfg.max_request_body_bytes)
     app.state.settings = cfg
     app.state.store = store
     app.state.broker = broker
     app.state.dedup = dedup
     app.state.agent = agent
+    app.state.aws_orchestrator = aws_orchestrator
     app.state.tasks = active_tasks
 
     def _schedule_investigation(incident_id: str) -> None:
         async def _run_and_notify() -> IncidentRecord:
             rec = await agent.investigate(incident_id)
+            if rec.report is not None:
+                aws_orchestrator.sync_incident_best_effort(
+                    incident_id=rec.incident_id,
+                    service=rec.service,
+                    alert_name=rec.alert_name,
+                    status=rec.status,
+                    severity=rec.report.severity,
+                    root_cause_category=rec.report.root_cause_category,
+                    confidence=rec.report.confidence,
+                    mttr_seconds=max(0.0, rec.duration_ms / 1000.0),
+                )
             if notifications.slack_configured:
                 await notifications.notify_slack(rec, "investigation_completed")
             if (
@@ -137,11 +191,187 @@ def create_app(
             "service": "sentinel-agent",
             "llm_provider": cfg.llm_provider,
             "llm_model": cfg.llm_model,
+            "demo_mode": cfg.demo_mode,
         }
 
+    @app.get("/ready")
+    async def ready() -> JSONResponse:
+        if store.ping():
+            return JSONResponse(status_code=200, content={"status": "ready", "database": "ok"})
+        return JSONResponse(status_code=503, content={"status": "unavailable", "database": "error"})
+
+    @app.get("/auth/session", response_model=AuthSessionStatus)
+    async def get_auth_session(request: Request) -> AuthSessionStatus:
+        is_auth, actor = resolve_operator_identity(request, cfg)
+        return AuthSessionStatus(
+            authenticated=is_auth,
+            role="operator" if is_auth else "public_demo",
+            actor=actor,
+            demo_mode=cfg.demo_mode,
+            auth_enforced=cfg.is_auth_enforced,
+            operator_login_enabled=bool(cfg.operator_auth_token.strip()),
+            environment=cfg.environment,
+        )
+
+    @app.post("/auth/login", response_model=AuthSessionStatus)
+    async def login_operator(
+        payload: AuthLoginRequest,
+        request: Request,
+        response: Response,
+    ) -> AuthSessionStatus:
+        expected = cfg.operator_auth_token.strip()
+        if not expected:
+            raise HTTPException(
+                status_code=403,
+                detail="Operator login disabled because OPERATOR_AUTH_TOKEN is not configured.",
+            )
+        if not hmac.compare_digest(payload.token.strip(), expected):
+            log_structured_audit(
+                event_type="operator_login_failed",
+                actor=payload.actor,
+                role="public_demo",
+                request=request,
+                status_code=401,
+                cfg=cfg,
+                detail="Invalid operator token submitted.",
+            )
+            raise HTTPException(status_code=401, detail="Invalid operator credentials.")
+
+        cookie_val = sign_operator_session_cookie(actor=payload.actor, cfg=cfg)
+        is_https = (
+            cfg.cookie_secure
+            or request.url.scheme == "https"
+            or request.headers.get("x-forwarded-proto", "").lower() == "https"
+        )
+        response.set_cookie(
+            key=OPERATOR_COOKIE_NAME,
+            value=cookie_val,
+            max_age=cfg.session_ttl_seconds,
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+            path="/",
+        )
+        log_structured_audit(
+            event_type="operator_login_succeeded",
+            actor=payload.actor,
+            role="operator",
+            request=request,
+            status_code=200,
+            cfg=cfg,
+            detail="Issued signed HttpOnly operator session cookie.",
+        )
+        return AuthSessionStatus(
+            authenticated=True,
+            role="operator",
+            actor=payload.actor,
+            demo_mode=cfg.demo_mode,
+            auth_enforced=cfg.is_auth_enforced,
+            operator_login_enabled=True,
+            environment=cfg.environment,
+        )
+
+    @app.post("/auth/logout")
+    async def logout_operator(request: Request, response: Response) -> dict[str, str]:
+        _, actor = resolve_operator_identity(request, cfg)
+        response.delete_cookie(key=OPERATOR_COOKIE_NAME, path="/")
+        log_structured_audit(
+            event_type="operator_logout",
+            actor=actor,
+            role="public_demo",
+            request=request,
+            status_code=200,
+            cfg=cfg,
+            detail="Cleared operator session cookie.",
+        )
+        return {"status": "logged_out"}
+
+    @app.get("/demo/scenarios", response_model=list[DemoScenarioSpec])
+    async def get_demo_scenarios() -> list[DemoScenarioSpec]:
+        return list_demo_scenarios()
+
+    @app.post("/demo/incidents/{scenario_id}/trigger")
+    async def trigger_demo_incident(scenario_id: str, request: Request) -> Any:
+        if not cfg.demo_mode and cfg.environment == "prod":
+            raise HTTPException(status_code=403, detail="DEMO_MODE is disabled.")
+        try:
+            rec = await simulate_demo_investigation(
+                scenario_id=scenario_id,
+                store=store,
+                broker=broker,
+                step_delay_seconds=0.25 if cfg.demo_mode else 0.05,
+                background_tasks=demo_tasks,
+                max_demo_incidents=cfg.max_demo_incidents,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        log_structured_audit(
+            event_type="demo_incident_triggered",
+            actor="public-demo-visitor",
+            role="public_demo",
+            request=request,
+            status_code=202,
+            cfg=cfg,
+            incident_id=rec.incident_id,
+            detail=f"Triggered predefined demo scenario '{scenario_id}'.",
+        )
+        return JSONResponse(
+            status_code=202,
+            content={
+                "status": "accepted",
+                "incident_id": rec.incident_id,
+                "scenario_id": scenario_id,
+                "is_simulated": True,
+            },
+        )
+
+    @app.post("/demo/incidents/{incident_id}/postmortem", response_model=PostmortemRecord)
+    async def generate_demo_postmortem(incident_id: str, request: Request) -> PostmortemRecord:
+        if not cfg.demo_mode and cfg.environment == "prod":
+            raise HTTPException(status_code=403, detail="DEMO_MODE is disabled.")
+        incident = store.get_incident(incident_id)
+        if incident is None:
+            raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
+        if not incident.is_simulated:
+            raise HTTPException(
+                status_code=403,
+                detail=("Public demo postmortem endpoint only supports simulated demo incidents."),
+            )
+        pm = postmortem_generator.generate(
+            incident=incident,
+            audit_events=store.list_audit_events(incident_id),
+            remediations=store.list_remediations(incident_id=incident_id),
+            prs=store.list_github_prs(incident_id=incident_id),
+            executions=[],
+        )
+        store.save_postmortem(pm)
+        log_structured_audit(
+            event_type="demo_postmortem_generated",
+            actor="public-demo-visitor",
+            role="public_demo",
+            request=request,
+            status_code=200,
+            cfg=cfg,
+            incident_id=incident_id,
+            detail=f"Generated simulated demo postmortem {pm.postmortem_id}.",
+        )
+        return pm
+
     @app.post("/webhooks/alertmanager")
-    async def ingest_alertmanager(payload: AlertmanagerWebhookPayload) -> Any:
-        from fastapi.responses import JSONResponse
+    async def ingest_alertmanager(payload: AlertmanagerWebhookPayload, request: Request) -> Any:
+        raw_body = await request.body()
+        is_op, _ = resolve_operator_identity(request, cfg)
+        sig_ok = verify_webhook_secret_or_hmac(
+            configured_secret=cfg.alertmanager_webhook_secret,
+            signature_header=request.headers.get("X-Sentinel-Signature", ""),
+            token_header=request.headers.get("X-Webhook-Secret", ""),
+            raw_body=raw_body,
+            required=cfg.is_auth_enforced or bool(cfg.alertmanager_webhook_secret.strip()),
+        )
+        if not sig_ok and not (cfg.is_auth_enforced and is_op and cfg.operator_auth_token.strip()):
+            raise HTTPException(
+                status_code=401, detail="Invalid or missing Alertmanager webhook signature."
+            )
 
         firing = [a for a in payload.alerts if a.status.lower() != "resolved"]
         fp, alertname, service = extract_alert_identity(payload)
@@ -220,9 +450,21 @@ def create_app(
         )
 
     @app.post("/webhooks/test-failure")
-    async def ingest_test_failure(payload: RunnerFailureWebhookPayload) -> Any:
+    async def ingest_test_failure(payload: RunnerFailureWebhookPayload, request: Request) -> Any:
         """Ingest a CI or test-runner failure distinctly from Prometheus alerts."""
-        from fastapi.responses import JSONResponse
+        raw_body = await request.body()
+        is_op, _ = resolve_operator_identity(request, cfg)
+        sig_ok = verify_webhook_secret_or_hmac(
+            configured_secret=cfg.test_failure_webhook_secret,
+            signature_header=request.headers.get("X-Sentinel-Signature", ""),
+            token_header=request.headers.get("X-Webhook-Secret", ""),
+            raw_body=raw_body,
+            required=cfg.is_auth_enforced or bool(cfg.test_failure_webhook_secret.strip()),
+        )
+        if not sig_ok and not (cfg.is_auth_enforced and is_op and cfg.operator_auth_token.strip()):
+            raise HTTPException(
+                status_code=401, detail="Invalid or missing test-failure webhook signature."
+            )
 
         tf = payload.failure
         fp = (payload.fingerprint or "").strip()
@@ -340,7 +582,9 @@ def create_app(
     async def approve_incident(
         incident_id: str,
         decision: ApprovalDecisionRequest,
+        request: Request,
     ) -> IncidentDetailResponse:
+        op_actor = require_operator(request, cfg)
         try:
             record, _ = store.record_approval_decision(incident_id, decision, approved=True)
         except LookupError as exc:
@@ -351,6 +595,16 @@ def create_app(
             incident_id,
             "approval_updated",
             {"status": record.status, "actor": decision.actor, "comment": decision.comment},
+        )
+        log_structured_audit(
+            event_type="incident_approved",
+            actor=op_actor,
+            role="operator",
+            request=request,
+            status_code=200,
+            cfg=cfg,
+            incident_id=incident_id,
+            detail=f"Approved incident by {decision.actor}",
         )
         if notifications.pagerduty_configured:
             await notifications.notify_pagerduty(record, "acknowledge")
@@ -365,7 +619,9 @@ def create_app(
     async def reject_incident(
         incident_id: str,
         decision: ApprovalDecisionRequest,
+        request: Request,
     ) -> IncidentDetailResponse:
+        op_actor = require_operator(request, cfg)
         try:
             record, _ = store.record_approval_decision(incident_id, decision, approved=False)
         except LookupError as exc:
@@ -376,6 +632,16 @@ def create_app(
             incident_id,
             "approval_updated",
             {"status": record.status, "actor": decision.actor, "comment": decision.comment},
+        )
+        log_structured_audit(
+            event_type="incident_rejected",
+            actor=op_actor,
+            role="operator",
+            request=request,
+            status_code=200,
+            cfg=cfg,
+            incident_id=incident_id,
+            detail=f"Rejected incident by {decision.actor}",
         )
         trace_ids = record.report.cited_trace_ids if record.report else []
         return IncidentDetailResponse(
@@ -393,8 +659,10 @@ def create_app(
     @app.post("/incidents/{incident_id}/remediate", response_model=RemediationProposal)
     async def remediate_incident(
         incident_id: str,
+        request: Request,
         payload: RemediationRequest | None = None,
     ) -> RemediationProposal:
+        op_actor = require_operator(request, cfg)
         record = store.get_incident(incident_id)
         if record is None:
             raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
@@ -421,6 +689,16 @@ def create_app(
                     "proposal_hash": proposal.proposal_hash,
                 }
             ),
+        )
+        log_structured_audit(
+            event_type="remediation_proposed",
+            actor=op_actor,
+            role="operator",
+            request=request,
+            status_code=200,
+            cfg=cfg,
+            incident_id=incident_id,
+            detail=f"Proposed {proposal.proposal_id} ({proposal.remediation_type})",
         )
         broker.publish(
             incident_id,
@@ -457,7 +735,9 @@ def create_app(
     async def approve_remediation(
         proposal_id: str,
         decision: RemediationDecisionRequest,
+        request: Request,
     ) -> RemediationProposal:
+        op_actor = require_operator(request, cfg)
         try:
             updated = store.decide_remediation(proposal_id, decision, approved=True)
         except LookupError as exc:
@@ -465,13 +745,25 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         broker.publish(updated.incident_id, "remediation_updated", updated.model_dump(mode="json"))
+        log_structured_audit(
+            event_type="remediation_approved",
+            actor=op_actor,
+            role="operator",
+            request=request,
+            status_code=200,
+            cfg=cfg,
+            incident_id=updated.incident_id,
+            detail=f"Approved proposal {proposal_id}",
+        )
         return updated
 
     @app.post("/remediations/{proposal_id}/reject", response_model=RemediationProposal)
     async def reject_remediation(
         proposal_id: str,
         decision: RemediationDecisionRequest,
+        request: Request,
     ) -> RemediationProposal:
+        op_actor = require_operator(request, cfg)
         try:
             updated = store.decide_remediation(proposal_id, decision, approved=False)
         except LookupError as exc:
@@ -479,6 +771,16 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         broker.publish(updated.incident_id, "remediation_updated", updated.model_dump(mode="json"))
+        log_structured_audit(
+            event_type="remediation_rejected",
+            actor=op_actor,
+            role="operator",
+            request=request,
+            status_code=200,
+            cfg=cfg,
+            incident_id=updated.incident_id,
+            detail=f"Rejected proposal {proposal_id}",
+        )
         return updated
 
     app.include_router(
@@ -501,8 +803,15 @@ def create_app(
     )
     app.include_router(
         build_postmortems_router(
+            settings=cfg,
             store=store,
             generator=postmortem_generator,
+        )
+    )
+    app.include_router(
+        build_aws_router(
+            settings=cfg,
+            aws_orchestrator=aws_orchestrator,
         )
     )
 

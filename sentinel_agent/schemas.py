@@ -152,6 +152,37 @@ class IncidentReport(BaseModel):
     grounding_issues: list[str] = Field(default_factory=list)
 
 
+class DemoScenarioSpec(BaseModel):
+    """Predefined simulated incident scenario available in DEMO_MODE."""
+
+    scenario_id: str
+    title: str
+    service: str
+    severity: SeverityLevel
+    root_cause_category: RootCauseCategory
+    source_type: Literal["alertmanager", "test_runner"] = "alertmanager"
+    description: str
+
+
+class AuthLoginRequest(BaseModel):
+    """Operator credential exchange request for HttpOnly signed session cookie."""
+
+    token: str = Field(min_length=1, max_length=512)
+    actor: str = Field(default="sre-operator", min_length=1, max_length=128)
+
+
+class AuthSessionStatus(BaseModel):
+    """Safe non-secret session & DEMO_MODE capability summary."""
+
+    authenticated: bool
+    role: Literal["operator", "public_demo"]
+    actor: str
+    demo_mode: bool
+    auth_enforced: bool
+    operator_login_enabled: bool
+    environment: str
+
+
 class AuditEvent(BaseModel):
     """Immutable HITL / workflow audit log entry."""
 
@@ -187,6 +218,8 @@ class IncidentRecord(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     source_type: Literal["alertmanager", "test_runner"] = "alertmanager"
     test_failure: RunnerFailureContext | None = None
+    is_simulated: bool = False
+    demo_scenario_id: str | None = None
 
 
 class IncidentSummary(BaseModel):
@@ -205,6 +238,8 @@ class IncidentSummary(BaseModel):
     total_cost_usd: float = 0.0
     duration_ms: float = 0.0
     source_type: Literal["alertmanager", "test_runner"] = "alertmanager"
+    is_simulated: bool = False
+    demo_scenario_id: str | None = None
     created_at: datetime
     updated_at: datetime
 

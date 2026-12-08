@@ -77,6 +77,37 @@ class Settings(BaseSettings):
         default_factory=lambda: str(Path(tempfile.gettempdir()) / "sentinel_postmortems")
     )
 
+    # Zero-Cost LocalStack / AWS SDK Integration (no paid AWS calls permitted when local_only=true)
+    aws_integration_enabled: bool = False
+    aws_zero_cost_local_only: bool = True
+    aws_endpoint_url: str = ""
+    aws_region: str = "us-east-1"
+    aws_access_key_id: str = "test"
+    aws_secret_access_key: str = "test"
+    aws_s3_bucket: str = "sentinel-incidents-local"
+    aws_sqs_queue_name: str = "sentinel-incident-queue"
+    aws_sqs_dlq_name: str = "sentinel-incident-dlq"
+    aws_sns_topic_name: str = "sentinel-incident-alerts"
+    aws_dynamodb_table_name: str = "sentinel-incidents"
+    aws_lambda_function_name: str = "sentinel-incident-normalizer"
+    aws_cw_log_group: str = "/sentinel/incidents"
+
+    # Runtime security, auth & public demo controls
+    environment: Literal["dev", "staging", "prod"] = "dev"
+    demo_mode: bool = False
+    operator_auth_required: bool = False
+    operator_auth_token: str = ""
+    session_signing_secret: str = ""
+    session_ttl_seconds: int = Field(default=3600, ge=300, le=86400)
+    cookie_secure: bool = False
+    cors_allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    max_request_body_bytes: int = Field(default=524_288, ge=4096, le=10_485_760)
+    rate_limit_requests_per_minute: int = Field(default=120, ge=5, le=10_000)
+    demo_trigger_rate_limit_per_minute: int = Field(default=12, ge=1, le=600)
+    max_demo_incidents: int = Field(default=30, ge=3, le=200)
+    alertmanager_webhook_secret: str = ""
+    test_failure_webhook_secret: str = ""
+
     # Operational guardrails
     agent_max_tool_calls: int = Field(default=10, ge=1, le=25)
     agent_timeout_seconds: float = Field(default=120.0, ge=1.0, le=900.0)
@@ -105,9 +136,32 @@ class Settings(BaseSettings):
                 self.pagerduty_routing_key,
                 self.pagerduty_webhook_secret,
                 self.executor_shared_secret,
+                self.operator_auth_token,
+                self.session_signing_secret,
+                self.alertmanager_webhook_secret,
+                self.test_failure_webhook_secret,
             )
             if s.strip()
         ]
+
+    @property
+    def is_auth_enforced(self) -> bool:
+        """Enforce operator authentication whenever DEMO_MODE, prod, or token/flag is enabled."""
+        return (
+            self.demo_mode
+            or self.operator_auth_required
+            or self.environment == "prod"
+            or bool(self.operator_auth_token.strip())
+        )
+
+    @property
+    def parsed_cors_origins(self) -> list[str]:
+        """Return explicit CORS origins without wildcard when auth/cookies are active."""
+        origins = [o.strip().rstrip("/") for o in self.cors_allowed_origins.split(",") if o.strip()]
+        dash = self.dashboard_base_url.strip().rstrip("/")
+        if dash and dash not in origins and "example.com" not in dash:
+            origins.append(dash)
+        return origins or ["http://localhost:3000"]
 
     @property
     def effective_database_url(self) -> str:

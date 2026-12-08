@@ -5,7 +5,7 @@ import uuid
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from remediation_executor.policy import (
     PolicyViolationError,
@@ -23,6 +23,7 @@ from sentinel_agent.schemas import (
     ExecutionRecord,
     utc_now,
 )
+from sentinel_agent.security import log_structured_audit, require_operator
 from sentinel_agent.store import EventBroker, IncidentStore
 
 
@@ -65,7 +66,8 @@ def build_execution_router(
         )
 
     @router.post("/execution/propose", response_model=ExecutionRecord)
-    async def propose_execution(req: ExecutionProposalRequest) -> ExecutionRecord:
+    async def propose_execution(req: ExecutionProposalRequest, request: Request) -> ExecutionRecord:
+        op_actor = require_operator(request, settings)
         incident = store.get_incident(req.incident_id)
         if incident is None:
             raise HTTPException(status_code=404, detail=f"Incident '{req.incident_id}' not found.")
@@ -120,13 +122,25 @@ def build_execution_router(
             ),
         )
         broker.publish(rec.incident_id, "execution_proposed", rec.model_dump(mode="json"))
+        log_structured_audit(
+            event_type="execution_proposed",
+            actor=op_actor,
+            role="operator",
+            request=request,
+            status_code=200,
+            cfg=settings,
+            incident_id=rec.incident_id,
+            detail=f"Proposed execution {rec.execution_id} ({rec.action_type})",
+        )
         return rec
 
     @router.post("/execution/{execution_id}/approve", response_model=ExecutionRecord)
     async def approve_execution(
         execution_id: str,
         decision: ExecutionApprovalRequest,
+        request: Request,
     ) -> ExecutionRecord:
+        op_actor = require_operator(request, settings)
         rec = store.get_execution(execution_id)
         if rec is None:
             raise HTTPException(status_code=404, detail=f"Execution '{execution_id}' not found.")
@@ -160,13 +174,25 @@ def build_execution_router(
             f"reason={decision.reason}",
         )
         broker.publish(rec.incident_id, "execution_updated", rec.model_dump(mode="json"))
+        log_structured_audit(
+            event_type="execution_approved",
+            actor=op_actor,
+            role="operator",
+            request=request,
+            status_code=200,
+            cfg=settings,
+            incident_id=rec.incident_id,
+            detail=f"Execution {execution_id} approved ({rec.action_type} on {rec.target_service})",
+        )
         return rec
 
     @router.post("/execution/{execution_id}/reject", response_model=ExecutionRecord)
     async def reject_execution(
         execution_id: str,
         decision: ExecutionApprovalRequest,
+        request: Request,
     ) -> ExecutionRecord:
+        require_operator(request, settings)
         rec = store.get_execution(execution_id)
         if rec is None:
             raise HTTPException(status_code=404, detail=f"Execution '{execution_id}' not found.")
@@ -181,7 +207,8 @@ def build_execution_router(
         return rec
 
     @router.post("/execution/{execution_id}/execute", response_model=ExecutionRecord)
-    async def run_approved_execution(execution_id: str) -> ExecutionRecord:
+    async def run_approved_execution(execution_id: str, request: Request) -> ExecutionRecord:
+        op_actor = require_operator(request, settings)
         rec = store.get_execution(execution_id)
         if rec is None:
             raise HTTPException(status_code=404, detail=f"Execution '{execution_id}' not found.")
@@ -295,30 +322,45 @@ def build_execution_router(
                     inc, "resolve", idempotency_suffix=rec.execution_id
                 )
 
+        log_structured_audit(
+            event_type="execution_executed",
+            actor=op_actor,
+            role="operator",
+            request=request,
+            status_code=200,
+            cfg=settings,
+            incident_id=rec.incident_id,
+            detail=f"Execution {execution_id} status={rec.status} dry_run={rec.dry_run}",
+        )
         return rec
 
     @router.get("/executions", response_model=list[ExecutionRecord])
     async def list_executions(
+        request: Request,
         incident_id: str | None = None,
         limit: int = Query(default=50, ge=1, le=200),
     ) -> list[ExecutionRecord]:
+        require_operator(request, settings)
         return store.list_executions(incident_id=incident_id, limit=limit)
 
     @router.get("/executions/{execution_id}", response_model=ExecutionRecord)
-    async def get_execution(execution_id: str) -> ExecutionRecord:
+    async def get_execution(execution_id: str, request: Request) -> ExecutionRecord:
+        require_operator(request, settings)
         rec = store.get_execution(execution_id)
         if rec is None:
             raise HTTPException(status_code=404, detail=f"Execution '{execution_id}' not found.")
         return rec
 
     @router.get("/executions/{execution_id}/audit", response_model=list[ExecutionAuditEvent])
-    async def get_execution_audit(execution_id: str) -> list[ExecutionAuditEvent]:
+    async def get_execution_audit(execution_id: str, request: Request) -> list[ExecutionAuditEvent]:
+        require_operator(request, settings)
         if store.get_execution(execution_id) is None:
             raise HTTPException(status_code=404, detail=f"Execution '{execution_id}' not found.")
         return store.list_execution_audit(execution_id)
 
     @router.get("/execution/k8s/state")
-    async def get_executor_k8s_state() -> dict[str, Any]:
+    async def get_executor_k8s_state(request: Request) -> dict[str, Any]:
+        require_operator(request, settings)
         url = f"{settings.executor_url.rstrip('/')}/k8s/state"
         try:
             if executor_client is not None:

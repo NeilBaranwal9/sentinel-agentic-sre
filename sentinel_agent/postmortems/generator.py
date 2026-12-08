@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sentinel_agent.postmortems.exporter import export_postmortem_files
@@ -15,6 +16,10 @@ from sentinel_agent.schemas import (
     RemediationProposal,
     utc_now,
 )
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
 class PostmortemGenerator:
@@ -81,15 +86,15 @@ class PostmortemGenerator:
                     ),
                 )
             )
-        timeline.sort(key=lambda item: item.timestamp)
+        timeline.sort(key=lambda item: _as_utc(item.timestamp))
 
         verified_execs = [ex for ex in executions if ex.status == "verified"]
         resolved_ts = (
-            max(ex.executed_at or ex.updated_at for ex in verified_execs)
+            max(_as_utc(ex.executed_at or ex.updated_at) for ex in verified_execs)
             if verified_execs
-            else (incident.updated_at or utc_now())
+            else _as_utc(incident.updated_at or utc_now())
         )
-        mttr = max(0.0, round((resolved_ts - incident.created_at).total_seconds(), 2))
+        mttr = max(0.0, round((resolved_ts - _as_utc(incident.created_at)).total_seconds(), 2))
 
         pr_links = [f"Draft PR #{p.pr_number}: {p.pr_url} ({p.branch})" for p in prs]
         exec_summaries = [

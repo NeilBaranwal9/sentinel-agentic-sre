@@ -4,24 +4,32 @@ import json
 from collections import Counter
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 
+from sentinel_agent.config import Settings
 from sentinel_agent.postmortems.exporter import render_postmortem_markdown, render_postmortem_pdf
 from sentinel_agent.postmortems.generator import PostmortemGenerator
 from sentinel_agent.schemas import PostmortemRecord
+from sentinel_agent.security import require_operator
 from sentinel_agent.store import IncidentStore
 
 
 def build_postmortems_router(
     *,
+    settings: Settings | None = None,
     store: IncidentStore,
     generator: PostmortemGenerator,
 ) -> APIRouter:
     """Create FastAPI router for Incident Intelligence & Postmortem generation/exports."""
+    cfg = settings or Settings()
     router = APIRouter()
 
     @router.post("/incidents/{incident_id}/postmortem", response_model=PostmortemRecord)
-    async def generate_incident_postmortem(incident_id: str) -> PostmortemRecord:
+    async def generate_incident_postmortem(
+        incident_id: str,
+        request: Request,
+    ) -> PostmortemRecord:
+        require_operator(request, cfg)
         incident = store.get_incident(incident_id)
         if incident is None:
             raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")

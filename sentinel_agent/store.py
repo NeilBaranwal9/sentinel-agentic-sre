@@ -224,6 +224,42 @@ class IncidentStore:
         """Close pooled database connections cleanly."""
         self._engine.dispose()
 
+    def ping(self) -> bool:
+        """Verify active database connectivity for readiness probes."""
+        try:
+            with self._engine.connect() as conn:
+                conn.execute(sqlalchemy.text("SELECT 1"))
+            return True
+        except Exception:
+            return False
+
+    def prune_transient_demo_incidents(self, max_keep: int = 30) -> int:
+        """Remove oldest non-seed simulated demo incidents beyond max_keep."""
+        with self._engine.begin() as conn:
+            rows = conn.execute(
+                select(incidents_table.c.incident_id)
+                .where(
+                    incidents_table.c.incident_id.like("demo-%"),
+                    ~incidents_table.c.incident_id.like("demo-seed-%"),
+                )
+                .order_by(incidents_table.c.created_at.desc())
+            ).fetchall()
+            to_delete = [str(r[0]) for r in rows[max_keep:]]
+            if not to_delete:
+                return 0
+            for tbl in (
+                postmortems_table,
+                execution_audit_events_table,
+                execution_requests_table,
+                github_prs_table,
+                remediations_table,
+                notification_deliveries_table,
+                audit_events_table,
+                incidents_table,
+            ):
+                conn.execute(tbl.delete().where(tbl.c.incident_id.in_(to_delete)))
+            return len(to_delete)
+
     def create_incident(self, record: IncidentRecord) -> IncidentRecord:
         """Persist a newly created incident."""
         payload = record.model_dump_json()
@@ -327,6 +363,8 @@ class IncidentStore:
                     total_cost_usd=rec.total_cost_usd,
                     duration_ms=rec.duration_ms,
                     source_type=rec.source_type,
+                    is_simulated=rec.is_simulated,
+                    demo_scenario_id=rec.demo_scenario_id,
                     created_at=rec.created_at,
                     updated_at=rec.updated_at,
                 )

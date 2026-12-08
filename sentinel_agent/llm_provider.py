@@ -424,7 +424,11 @@ class MockReplayProvider:
         )
         if (
             context.alert_name == "HighMemoryUsage"
-            or ("HighMemoryUsage" in alert_names and not has_active_load_trace)
+            or (
+                "HighMemoryUsage" in alert_names
+                and context.alert_name not in {"HighP95Latency", "DBPoolExhausted"}
+                and not has_active_load_trace
+            )
             or retained_max > 15_000_000
             or rss_max > 250_000_000
             or mem_tag
@@ -1049,8 +1053,10 @@ class MockReplayProvider:
                 active_window_traces or all_traces,
                 key=lambda t: (
                     bool(t.get("has_error")),
-                    float(t.get("duration_ms") or 0.0),
+                    float(t.get("duration_ms") or 0.0) >= 200.0,
+                    int(t.get("span_count") or 0) >= 20,
                     int(t.get("start_time_us") or 0),
+                    float(t.get("duration_ms") or 0.0),
                 ),
                 reverse=True,
             )

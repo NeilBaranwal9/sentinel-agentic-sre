@@ -22,6 +22,7 @@ from sentinel_agent.schemas import (
     RemediationProposal,
     SeverityLevel,
 )
+from sentinel_agent.security import validate_outbound_url
 from sentinel_agent.store import IncidentStore
 
 logger = logging.getLogger("sentinel.notifications")
@@ -118,6 +119,11 @@ class NotificationService:
         secrets = self._settings.configured_secrets()
         last_err = ""
         ext_ref = ""
+
+        try:
+            validate_outbound_url(url, allow_internal_vpc=self._settings.environment != "prod")
+        except (ValueError, PermissionError) as exc:
+            return False, 0, "", f"Blocked unsafe webhook URL: {exc}"
 
         async def _send_once(client: httpx.AsyncClient) -> httpx.Response:
             return await client.post(url, json=payload, headers=headers or {})

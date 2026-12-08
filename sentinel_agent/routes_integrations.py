@@ -19,6 +19,7 @@ from sentinel_agent.schemas import (
     IntegrationsStatusResponse,
     NotificationDelivery,
 )
+from sentinel_agent.security import log_structured_audit, require_operator
 from sentinel_agent.store import EventBroker, IncidentStore
 
 
@@ -36,8 +37,10 @@ def build_integrations_router(
     @router.post("/remediations/{proposal_id}/github-pr", response_model=GitHubPRRecord)
     async def create_github_draft_pr(
         proposal_id: str,
+        request: Request,
         payload: CreateDraftPRRequest | None = None,
     ) -> GitHubPRRecord:
+        op_actor = require_operator(request, settings)
         proposal = store.get_remediation(proposal_id)
         if proposal is None:
             raise HTTPException(
@@ -91,6 +94,16 @@ def build_integrations_router(
                 }
             ),
         )
+        log_structured_audit(
+            event_type="github_draft_pr_created",
+            actor=op_actor,
+            role="operator",
+            request=request,
+            status_code=200,
+            cfg=settings,
+            incident_id=incident.incident_id,
+            detail=f"Opened draft PR #{pr.pr_number} on {pr.repo} ({pr.branch})",
+        )
         broker.publish(incident.incident_id, "github_pr_created", pr.model_dump(mode="json"))
 
         if notifications.slack_configured:
@@ -123,9 +136,11 @@ def build_integrations_router(
 
     @router.get("/integrations/deliveries", response_model=list[NotificationDelivery])
     async def list_deliveries(
+        request: Request,
         incident_id: str | None = None,
         limit: int = Query(default=50, ge=1, le=200),
     ) -> list[NotificationDelivery]:
+        require_operator(request, settings)
         return store.list_deliveries(incident_id=incident_id, limit=limit)
 
     @router.post("/integrations/slack/events")
