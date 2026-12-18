@@ -136,7 +136,7 @@ export const PAGE_HELP_CONTENT: Record<AppPageId, PageHelpSpec> = {
     whatDoes:
       "Inspects any public GitHub repository live via the edge inspector or GitHub REST API and analyzes pasted stack traces, logs, or Prometheus/OTel JSON against your chosen file.",
     inputsExpected: [
-      "GitHub repository URL or owner/repo slug (e.g. NeilBaranwal9/sentinel).",
+      "GitHub repository URL or owner/repo slug (e.g. NeilBaranwal9/sentinel-agentic-sre).",
       "Service name, severity, incident title, target file path, and multi-line logs/stack trace (or .log/.txt/.json upload).",
     ],
     tryItChecklist: [

@@ -31,8 +31,8 @@ def test_settings_effective_repo_root_prefers_target_override(tmp_path: Path) ->
 @pytest.mark.unit
 def test_validate_github_repo_url_accepts_safe_slugs_and_rejects_injection() -> None:
     assert (
-        validate_github_repo_url("https://github.com/NeilBaranwal9/sentinel")
-        == "https://github.com/NeilBaranwal9/sentinel.git"
+        validate_github_repo_url("https://github.com/NeilBaranwal9/sentinel-agentic-sre")
+        == "https://github.com/NeilBaranwal9/sentinel-agentic-sre.git"
     )
     assert validate_github_repo_url("tiangolo/fastapi") == "https://github.com/tiangolo/fastapi.git"
 

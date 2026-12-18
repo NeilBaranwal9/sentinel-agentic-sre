@@ -33,7 +33,7 @@ export const RepoLogAnalyzerPage: React.FC<RepoLogAnalyzerPageProps> = ({
   onNavigate,
 }) => {
   const [repoInput, setRepoInput] = useState(
-    activeRepo?.htmlUrl || "https://github.com/NeilBaranwal9/sentinel",
+    activeRepo?.htmlUrl || "https://github.com/NeilBaranwal9/sentinel-agentic-sre",
   );
   const [repoBusy, setRepoBusy] = useState(false);
   const [repoErr, setRepoErr] = useState<string | null>(null);
@@ -51,7 +51,7 @@ export const RepoLogAnalyzerPage: React.FC<RepoLogAnalyzerPageProps> = ({
 
   const handleLoadRepo = async (e?: React.FormEvent, overrideUrl?: string) => {
     if (e) e.preventDefault();
-    const target = (overrideUrl ?? repoInput).trim();
+    const target = String(overrideUrl ?? repoInput ?? "").trim();
     if (!target) return;
     setRepoBusy(true);
     setRepoErr(null);
@@ -132,7 +132,7 @@ export const RepoLogAnalyzerPage: React.FC<RepoLogAnalyzerPageProps> = ({
         service: service.trim(),
         severity,
         logsOrTrace: logsOrTrace.trim(),
-        repoUrl: activeRepo?.htmlUrl || repoInput.trim() || undefined,
+        repoUrl: activeRepo?.htmlUrl || (repoInput || "").trim() || undefined,
         filePath: targetFilePath.trim() || undefined,
         fileContent,
       });
@@ -163,7 +163,7 @@ export const RepoLogAnalyzerPage: React.FC<RepoLogAnalyzerPageProps> = ({
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <span className="cs-text-muted">Quick examples:</span>
-            {["NeilBaranwal9/sentinel", "tiangolo/fastapi", "pallets/flask"].map((slug) => (
+            {["NeilBaranwal9/sentinel-agentic-sre", "tiangolo/fastapi", "pallets/flask"].map((slug) => (
               <button
                 key={slug}
                 type="button"

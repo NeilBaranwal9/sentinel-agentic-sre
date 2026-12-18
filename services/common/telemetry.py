@@ -54,11 +54,11 @@ def configure_telemetry(
     )
 
     if not _HTTPX_INSTRUMENTED:
-        HTTPXClientInstrumentor().instrument(tracer_provider=provider)  # type: ignore[no-untyped-call]
+        HTTPXClientInstrumentor().instrument(tracer_provider=provider)
         _HTTPX_INSTRUMENTED = True
 
     if engine is not None and not _SQLALCHEMY_INSTRUMENTED:
-        SQLAlchemyInstrumentor().instrument(engine=engine, tracer_provider=provider)  # type: ignore[no-untyped-call]
+        SQLAlchemyInstrumentor().instrument(engine=engine, tracer_provider=provider)
         _SQLALCHEMY_INSTRUMENTED = True
 
     return provider

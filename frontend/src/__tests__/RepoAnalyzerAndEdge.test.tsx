@@ -6,16 +6,17 @@ import {
   normalizeGitHubRepo,
 } from "../../functions/api/repo/inspect";
 import { analyzeCustomIncidentLocally, computeSha256Hex } from "../lib/analyzer";
+import { sentinelApi } from "../api/client";
 import { OverviewQuickstartPage } from "../components/OverviewQuickstartPage";
 import { RepoLogAnalyzerPage } from "../components/RepoLogAnalyzerPage";
 import type { RepoWorkspace } from "../types/api";
 
 describe("Edge Repo Inspector & Analyzer", () => {
   it("normalizes GitHub slugs and rejects non-GitHub or traversal inputs", () => {
-    expect(normalizeGitHubRepo("https://github.com/NeilBaranwal9/sentinel")).toEqual({
+    expect(normalizeGitHubRepo("https://github.com/NeilBaranwal9/sentinel-agentic-sre")).toEqual({
       owner: "NeilBaranwal9",
-      repo: "sentinel",
-      fullName: "NeilBaranwal9/sentinel",
+      repo: "sentinel-agentic-sre",
+      fullName: "NeilBaranwal9/sentinel-agentic-sre",
     });
     expect(normalizeGitHubRepo("tiangolo/fastapi")).toEqual({
       owner: "tiangolo",
@@ -115,14 +116,14 @@ describe("Edge Repo Inspector & Analyzer", () => {
   it("drives RepoLogAnalyzerPage & OverviewQuickstartPage interactively", async () => {
     const user = userEvent.setup();
     const mockWs: RepoWorkspace = {
-      fullName: "NeilBaranwal9/sentinel",
+      fullName: "NeilBaranwal9/sentinel-agentic-sre",
       owner: "NeilBaranwal9",
-      name: "sentinel",
+      name: "sentinel-agentic-sre",
       description: "Agentic SRE",
       defaultBranch: "main",
       language: "Python",
       stars: 12,
-      htmlUrl: "https://github.com/NeilBaranwal9/sentinel",
+      htmlUrl: "https://github.com/NeilBaranwal9/sentinel-agentic-sre",
       updatedAt: "2026-12-18T00:00:00Z",
       files: [{ path: "sentinel_agent/main.py", size: 4200 }],
       truncated: false,
@@ -131,7 +132,7 @@ describe("Edge Repo Inspector & Analyzer", () => {
         content: "def create_app():\n    return None\n",
         size: 36,
         sha: "sha1",
-        htmlUrl: "https://github.com/NeilBaranwal9/sentinel/blob/main/sentinel_agent/main.py",
+        htmlUrl: "https://github.com/NeilBaranwal9/sentinel-agentic-sre/blob/main/sentinel_agent/main.py",
       },
       source: "edge_proxy",
     };
@@ -180,5 +181,40 @@ describe("Edge Repo Inspector & Analyzer", () => {
     );
     await user.click(screen.getByRole("button", { name: /Analyze Logs & Generate Patch/i }));
     await waitFor(() => expect(analyzeSpy).toHaveBeenCalled());
+  });
+
+  it("flattens nested edge /api/repo/inspect payloads into valid RepoWorkspace objects", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          repo: {
+            fullName: "NeilBaranwal9/sentinel-agentic-sre",
+            owner: "NeilBaranwal9",
+            name: "sentinel-agentic-sre",
+            description: "Sentinel SRE",
+            defaultBranch: "main",
+            language: "Python",
+            stars: 5,
+            htmlUrl: "https://github.com/NeilBaranwal9/sentinel-agentic-sre",
+            updatedAt: "2026-12-18T00:00:00Z",
+          },
+          files: [{ path: "sentinel_agent/main.py", size: 100 }],
+          truncated: false,
+          selectedFile: null,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const ws = await sentinelApi.inspectGitHubRepo("NeilBaranwal9/sentinel-agentic-sre");
+      expect(ws.fullName).toBe("NeilBaranwal9/sentinel-agentic-sre");
+      expect(ws.htmlUrl).toBe("https://github.com/NeilBaranwal9/sentinel-agentic-sre");
+      expect(ws.defaultBranch).toBe("main");
+      expect(ws.files).toHaveLength(1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

@@ -217,7 +217,7 @@ export const SAMPLE_INCIDENT_TEMPLATES: SampleIncidentTemplate[] = [
     service: "checkout-api",
     severity: "critical",
     rootCauseCategory: "db_pool_exhaustion",
-    repoUrl: "https://github.com/NeilBaranwal9/sentinel",
+    repoUrl: "https://github.com/NeilBaranwal9/sentinel-agentic-sre",
     filePath: "services/order_service/db.py",
     logsOrTrace:
       "2026-12-18T08:14:22Z ERROR sqlalchemy.exc.TimeoutError: QueuePool limit of size 3 overflow 2 reached, connection timed out, timeout 30.00 (Background on this error at: https://sqlalche.me/e/20/3o7r)\n" +
@@ -233,7 +233,7 @@ export const SAMPLE_INCIDENT_TEMPLATES: SampleIncidentTemplate[] = [
     service: "edge-api-proxy",
     severity: "high",
     rootCauseCategory: "downstream_latency_spike",
-    repoUrl: "https://github.com/NeilBaranwal9/sentinel",
+    repoUrl: "https://github.com/NeilBaranwal9/sentinel-agentic-sre",
     filePath: "frontend/functions/api/aws/[[path]].ts",
     logsOrTrace:
       "2026-12-18T08:21:05Z WARN HTTP 429 ConcurrentInvocationLimitExceeded from upstream Lambda invoke\n" +
@@ -249,7 +249,7 @@ export const SAMPLE_INCIDENT_TEMPLATES: SampleIncidentTemplate[] = [
     service: "pricing-worker",
     severity: "critical",
     rootCauseCategory: "bad_config_env",
-    repoUrl: "https://github.com/NeilBaranwal9/sentinel",
+    repoUrl: "https://github.com/NeilBaranwal9/sentinel-agentic-sre",
     filePath: "services/order_service/pricing.py",
     logsOrTrace:
       "Traceback (most recent call last):\n" +
@@ -267,7 +267,7 @@ export const SAMPLE_INCIDENT_TEMPLATES: SampleIncidentTemplate[] = [
     service: "telemetry-ingestor",
     severity: "high",
     rootCauseCategory: "memory_leak_pressure",
-    repoUrl: "https://github.com/NeilBaranwal9/sentinel",
+    repoUrl: "https://github.com/NeilBaranwal9/sentinel-agentic-sre",
     filePath: "sentinel_agent/store.py",
     logsOrTrace:
       "k8s.pod.event reason=OOMKilled container=ingestor memory_limit_mb=512 heap_used_mb=511\n" +

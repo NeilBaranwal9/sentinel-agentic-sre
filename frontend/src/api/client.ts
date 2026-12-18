@@ -435,11 +435,31 @@ export const sentinelApi = {
       });
       const contentType = res.headers.get("content-type") || "";
       if (contentType.includes("application/json")) {
-        const json = (await res.json()) as RepoWorkspace & { error?: string };
+        const json = (await res.json()) as Partial<RepoWorkspace> & {
+          repo?: Partial<RepoWorkspace>;
+          error?: string;
+        };
         if (!res.ok) {
           throw new Error(json.error || `GitHub inspection failed (HTTP ${res.status})`);
         }
-        const workspace: RepoWorkspace = { ...json, source: "edge_proxy" };
+        const meta = json.repo ?? json;
+        const resolvedFullName = String(meta.fullName || fullName);
+        const [metaOwner = "", metaName = ""] = resolvedFullName.split("/");
+        const workspace: RepoWorkspace = {
+          fullName: resolvedFullName,
+          owner: String(meta.owner || metaOwner),
+          name: String(meta.name || metaName),
+          description: String(meta.description || ""),
+          defaultBranch: String(meta.defaultBranch || "main"),
+          language: String(meta.language || "Mixed"),
+          stars: Number(meta.stars ?? 0),
+          htmlUrl: String(meta.htmlUrl || `https://github.com/${resolvedFullName}`),
+          updatedAt: String(meta.updatedAt || new Date().toISOString()),
+          files: Array.isArray(json.files) ? json.files : [],
+          truncated: Boolean(json.truncated),
+          selectedFile: json.selectedFile ?? null,
+          source: "edge_proxy",
+        };
         wsSaveRepo(workspace);
         return workspace;
       }
@@ -1019,7 +1039,7 @@ export const sentinelApi = {
   },
 
   getAwsCloudWatch(): Promise<AWSCloudWatchResponse> {
-    return requestAwsLiveOrLocal("/api/sentinel/aws/cloudwatch/metrics", STATIC_CLOUDWATCH);
+    return requestAwsLiveOrLocal("/api/sentinel/aws/cloudwatch/telemetry", STATIC_CLOUDWATCH);
   },
 
   subscribeIncidentStream(
