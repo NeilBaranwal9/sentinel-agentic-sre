@@ -10,7 +10,7 @@
 2. Search slow traces via `mcp-otel`:
    - `search_traces(service="api-gateway", only_errors=False, min_duration_ms=1000)`
    - Call `get_trace_details(trace_id)` and inspect the critical path / slowest child span (`inventory-service`).
-3. Inspect `services/inventory_service/routes.py` and `services/order_service/clients.py` via `mcp-repo` to verify timeouts and any injected delay flags.
+3. Inspect `services/inventory_service/main.py` and `services/order_service/clients.py` via `mcp-repo` to verify timeouts and any injected delay flags.
 
 ## Remediation
 - Attribute root cause to `inventory-service` (not `api-gateway` or `order-service` symptoms).

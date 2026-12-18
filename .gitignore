@@ -65,3 +65,7 @@ Thumbs.db
 brag-output/
 brag-output-*/
 .hyperframes/
+
+# Repowise local index databases (keep shared health rules only)
+.repowise/*
+!.repowise/health-rules.json

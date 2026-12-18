@@ -4,6 +4,7 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -18,6 +19,12 @@ from sentinel_agent.aws.iam_audit import IAMPermissionManager
 from sentinel_agent.aws.lambda_manager import LambdaNormalizerManager
 from sentinel_agent.aws.live_config import AWSConfigProtocol
 from sentinel_agent.aws.s3_store import S3ArtifactStore
+from sentinel_agent.aws.service_matrix import (
+    build_live_pipeline_steps,
+    build_live_service_matrix,
+    build_local_step,
+    build_localstack_service_matrix,
+)
 from sentinel_agent.aws.sns_publisher import SNSNotificationPublisher
 from sentinel_agent.aws.sqs_pipeline import SQSIncidentPipeline
 
@@ -57,6 +64,14 @@ DEMO_AWS_PAYLOADS: dict[str, dict[str, Any]] = {
 }
 
 
+def _resolve_client[T](
+    override: T | None,
+    cls: Callable[[AWSClientFactory], T],
+    factory: AWSClientFactory,
+) -> T:
+    return override if override is not None else cls(factory)
+
+
 class LocalStackAWSOrchestrator:
     """Coordinate Sentinel AWS workflows across AWS_PROVIDER=localstack or AWS_PROVIDER=live."""
 
@@ -74,14 +89,15 @@ class LocalStackAWSOrchestrator:
         cloudwatch: CloudWatchTelemetryClient | None = None,
     ) -> None:
         self.settings = settings
-        self.factory = factory or AWSClientFactory(settings)
-        self.s3 = s3 or S3ArtifactStore(self.factory)
-        self.sqs = sqs or SQSIncidentPipeline(self.factory)
-        self.sns = sns or SNSNotificationPublisher(self.factory)
-        self.lambda_mgr = lambda_mgr or LambdaNormalizerManager(self.factory)
-        self.dynamodb = dynamodb or DynamoDBIncidentStore(self.factory)
-        self.iam = iam or IAMPermissionManager(self.factory)
-        self.cloudwatch = cloudwatch or CloudWatchTelemetryClient(self.factory)
+        effective_factory = factory if factory is not None else AWSClientFactory(settings)
+        self.factory = effective_factory
+        self.s3 = _resolve_client(s3, S3ArtifactStore, effective_factory)
+        self.sqs = _resolve_client(sqs, SQSIncidentPipeline, effective_factory)
+        self.sns = _resolve_client(sns, SNSNotificationPublisher, effective_factory)
+        self.lambda_mgr = _resolve_client(lambda_mgr, LambdaNormalizerManager, effective_factory)
+        self.dynamodb = _resolve_client(dynamodb, DynamoDBIncidentStore, effective_factory)
+        self.iam = _resolve_client(iam, IAMPermissionManager, effective_factory)
+        self.cloudwatch = _resolve_client(cloudwatch, CloudWatchTelemetryClient, effective_factory)
         self._last_successful_op: dict[str, str] | None = None
 
     def _record_op(self, operation: str) -> None:
@@ -153,65 +169,37 @@ class LocalStackAWSOrchestrator:
             },
         }
 
-    def run_event_pipeline(
-        self, scenario_key: str, custom_payload: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
-        """Execute end-to-end event pipeline: SQS -> Lambda -> DynamoDB -> SNS -> S3 -> CW."""
-        if scenario_key not in DEMO_AWS_PAYLOADS or custom_payload is not None:
-            raise ValueError(f"Scenario '{scenario_key}' is not in DEMO_AWS_PAYLOADS allowlist.")
-
-        if self.factory.is_live_aws:
-            return self._run_live_event_pipeline(scenario_key)
-
-        self.factory.validate_zero_cost_guardrail()
-        base = dict(DEMO_AWS_PAYLOADS[scenario_key])
-        run_id = uuid.uuid4().hex[:6]
-        base["incident_id"] = f"{base['incident_id']}-{run_id}"
-        incident_id = str(base["incident_id"])
-
-        boot = self.bootstrap_all()
-        steps: list[dict[str, Any]] = []
-
-        # 1. Enqueue event into SQS
+    def _run_local_sqs_and_lambda(
+        self, base: dict[str, Any], incident_id: str, steps: list[dict[str, Any]]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         pub = self.sqs.publish_event(base)
         steps.append(
-            {
-                "stage": "sqs_enqueue",
-                "service": "Amazon SQS",
-                "status": "ok",
-                "detail": f"Published message {pub['message_id']} to {pub['queue_name']}",
-                "output": pub,
-            }
+            build_local_step(
+                "sqs_enqueue",
+                "Amazon SQS",
+                f"Published message {pub['message_id']} to {pub['queue_name']}",
+                pub,
+            )
         )
-
-        # 2. Consume from SQS for Lambda dispatch
         consumed = self.sqs.consume_batch(max_messages=10, auto_delete=True)
         matched = next(
             (
                 m
                 for m in reversed(consumed)
                 if isinstance(m.get("payload"), dict)
-                and (
-                    m["payload"].get("incident_id") == incident_id
-                    or m["payload"].get("normalized_incident_id") == incident_id
-                )
+                and incident_id
+                in (m["payload"].get("incident_id"), m["payload"].get("normalized_incident_id"))
             ),
             {"payload": base, "message_id": pub["message_id"], "receive_count": 1},
         )
         steps.append(
-            {
-                "stage": "sqs_consume",
-                "service": "Amazon SQS",
-                "status": "ok",
-                "detail": f"Consumed {len(consumed)} message(s); routing {incident_id} to Lambda",
-                "output": {
-                    "consumed_count": len(consumed),
-                    "selected_message": matched["message_id"],
-                },
-            }
+            build_local_step(
+                "sqs_consume",
+                "Amazon SQS",
+                f"Consumed {len(consumed)} message(s); routing {incident_id} to Lambda",
+                {"consumed_count": len(consumed), "selected_message": matched["message_id"]},
+            )
         )
-
-        # 3. Invoke Lambda normalizer
         lam_out = self.lambda_mgr.invoke_normalizer(
             {
                 "Records": [
@@ -229,20 +217,29 @@ class LocalStackAWSOrchestrator:
         if lam_out.get("function_error") or not normalized:
             raise RuntimeError(f"Lambda normalization failed: {lam_out}")
         steps.append(
-            {
-                "stage": "lambda_normalize",
-                "service": "AWS Lambda",
-                "status": "ok",
-                "detail": (
+            build_local_step(
+                "lambda_normalize",
+                "AWS Lambda",
+                (
                     f"Invoked {lam_out['function_name']} -> "
                     f"route={normalized.get('recommended_queue_route')} "
                     f"severity={normalized.get('severity')}"
                 ),
-                "output": lam_out,
-            }
+                lam_out,
+            )
         )
+        return pub, normalized
 
-        # 4. Write normalized workflow record into DynamoDB
+    def _run_local_persist_and_notify(
+        self,
+        *,
+        base: dict[str, Any],
+        incident_id: str,
+        boot: dict[str, Any],
+        pub: dict[str, Any],
+        normalized: dict[str, Any],
+        steps: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         ddb_item = self.dynamodb.put_incident_metadata(
             {
                 "incident_id": incident_id,
@@ -256,37 +253,28 @@ class LocalStackAWSOrchestrator:
             }
         )
         steps.append(
-            {
-                "stage": "dynamodb_upsert",
-                "service": "Amazon DynamoDB",
-                "status": "ok",
-                "detail": (
-                    f"Persisted incident '{incident_id}' into table {self.dynamodb.table_name}"
-                ),
-                "output": ddb_item,
-            }
+            build_local_step(
+                "dynamodb_upsert",
+                "Amazon DynamoDB",
+                f"Persisted incident '{incident_id}' into table {self.dynamodb.table_name}",
+                ddb_item,
+            )
         )
-
-        # 5. Publish notification to SNS (fan-out to subscribed SQS queue)
         topic_arn = boot["resources"]["sns"]["topic_arn"]
         sev_label = str(normalized.get("severity", "ALERT")).upper()
-        sns_subject = f"[{sev_label}] {normalized.get('service')}: {normalized.get('alert_name')}"
         sns_out = self.sns.publish_alert(
-            subject=sns_subject,
+            subject=f"[{sev_label}] {normalized.get('service')}: {normalized.get('alert_name')}",
             payload=normalized,
             topic_arn=topic_arn,
         )
         steps.append(
-            {
-                "stage": "sns_publish",
-                "service": "Amazon SNS",
-                "status": "ok",
-                "detail": f"Published SNS {sns_out['message_id']} to {self.sns.topic_name}",
-                "output": sns_out,
-            }
+            build_local_step(
+                "sns_publish",
+                "Amazon SNS",
+                f"Published SNS {sns_out['message_id']} to {self.sns.topic_name}",
+                sns_out,
+            )
         )
-
-        # 6. Upload grounded evidence & incident artifact to S3
         report_key = f"incidents/{incident_id}/report.json"
         s3_out = self.s3.upload_artifact(
             key=report_key,
@@ -304,21 +292,16 @@ class LocalStackAWSOrchestrator:
             metadata={"incident-id": incident_id, "service": str(normalized.get("service", ""))},
         )
         updated_ddb = self.dynamodb.update_incident_status(
-            incident_id,
-            status="archived_to_s3",
-            s3_report_key=report_key,
+            incident_id, status="archived_to_s3", s3_report_key=report_key
         )
         steps.append(
-            {
-                "stage": "s3_archive",
-                "service": "Amazon S3",
-                "status": "ok",
-                "detail": f"Uploaded {s3_out['s3_uri']} ({s3_out['size_bytes']} bytes)",
-                "output": s3_out,
-            }
+            build_local_step(
+                "s3_archive",
+                "Amazon S3",
+                f"Uploaded {s3_out['s3_uri']} ({s3_out['size_bytes']} bytes)",
+                s3_out,
+            )
         )
-
-        # 7. Emit CloudWatch structured log, custom metric & sync alarm state
         cw_out = self.cloudwatch.publish_incident_telemetry(
             incident_id=incident_id,
             service=str(normalized.get("service", "sentinel")),
@@ -329,16 +312,42 @@ class LocalStackAWSOrchestrator:
             trigger_alarm_state=True,
         )
         steps.append(
-            {
-                "stage": "cloudwatch_telemetry",
-                "service": "Amazon CloudWatch",
-                "status": "ok",
-                "detail": (
+            build_local_step(
+                "cloudwatch_telemetry",
+                "Amazon CloudWatch",
+                (
                     f"Wrote structured log + metric; alarm {cw_out['alarm_name']} "
                     f"state={cw_out['alarm_state_updated']}"
                 ),
-                "output": cw_out,
-            }
+                cw_out,
+            )
+        )
+        return updated_ddb, s3_out
+
+    def run_event_pipeline(
+        self, scenario_key: str, custom_payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Execute end-to-end event pipeline: SQS -> Lambda -> DynamoDB -> SNS -> S3 -> CW."""
+        if scenario_key not in DEMO_AWS_PAYLOADS or custom_payload is not None:
+            raise ValueError(f"Scenario '{scenario_key}' is not in DEMO_AWS_PAYLOADS allowlist.")
+        if self.factory.is_live_aws:
+            return self._run_live_event_pipeline(scenario_key)
+
+        self.factory.validate_zero_cost_guardrail()
+        base = dict(DEMO_AWS_PAYLOADS[scenario_key])
+        run_id = uuid.uuid4().hex[:6]
+        incident_id = f"{base['incident_id']}-{run_id}"
+        base["incident_id"] = incident_id
+        boot = self.bootstrap_all()
+        steps: list[dict[str, Any]] = []
+        pub, normalized = self._run_local_sqs_and_lambda(base, incident_id, steps)
+        updated_ddb, s3_out = self._run_local_persist_and_notify(
+            base=base,
+            incident_id=incident_id,
+            boot=boot,
+            pub=pub,
+            normalized=normalized,
+            steps=steps,
         )
         self._record_op("localstack.run_event_pipeline")
 
@@ -356,6 +365,23 @@ class LocalStackAWSOrchestrator:
             "s3_artifact": s3_out,
         }
 
+    def _poll_live_pipeline_completion(
+        self, incident_id: str, report_key: str
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        deadline = time.monotonic() + 14.0
+        while time.monotonic() < deadline:
+            rec = self.dynamodb.get_incident_metadata(incident_id)
+            if rec and rec.get("status") == "archived_to_s3":
+                head = self.s3.head_object(report_key)
+                if head is not None:
+                    return rec, head
+            time.sleep(0.4)
+        raise RuntimeError(
+            f"Live SQS->Lambda processor timed out waiting for '{incident_id}' (14s). "
+            f"Check AWS CloudWatch LogGroup '{self.settings.aws_cw_log_group}' and DLQ "
+            f"'{self.settings.aws_sqs_dlq_name}'."
+        )
+
     def _run_live_event_pipeline(self, scenario_key: str) -> dict[str, Any]:
         """Enqueue a demo incident onto real AWS SQS & wait for ESM Lambda -> DDB/SNS/S3/CW."""
         self.factory.validate_zero_cost_guardrail()
@@ -366,99 +392,23 @@ class LocalStackAWSOrchestrator:
         base["pipeline_run_id"] = f"aws-pipe-{run_id}"
 
         pub = self.sqs.publish_event(base)
-        report_key = f"incidents/{incident_id}/report.json"
-
-        ddb_record: dict[str, Any] | None = None
-        s3_meta: dict[str, Any] | None = None
-        deadline = time.monotonic() + 14.0
-        while time.monotonic() < deadline:
-            rec = self.dynamodb.get_incident_metadata(incident_id)
-            if rec and rec.get("status") == "archived_to_s3":
-                head = self.s3.head_object(report_key)
-                if head is not None:
-                    ddb_record = rec
-                    s3_meta = head
-                    break
-            time.sleep(0.4)
-
-        if ddb_record is None or s3_meta is None:
-            raise RuntimeError(
-                f"Live SQS->Lambda processor timed out waiting for '{incident_id}' (14s). "
-                f"Check AWS CloudWatch LogGroup '{self.settings.aws_cw_log_group}' and DLQ "
-                f"'{self.settings.aws_sqs_dlq_name}'."
-            )
-
+        ddb_record, s3_meta = self._poll_live_pipeline_completion(
+            incident_id, f"incidents/{incident_id}/report.json"
+        )
         cw_snap = self.cloudwatch.get_telemetry_snapshot(limit=5)
         self._record_op("aws.run_event_pipeline")
 
-        sns_msg_id = str(ddb_record.get("sns_message_id", ""))
-        steps = [
-            {
-                "stage": "sqs_enqueue",
-                "service": "Amazon SQS",
-                "status": "ok",
-                "detail": f"Enqueued message {pub['message_id']} into {pub['queue_name']}",
-                "output": pub,
-            },
-            {
-                "stage": "lambda_normalize",
-                "service": "AWS Lambda",
-                "status": "ok",
-                "detail": (
-                    f"SQS Event Source Mapping triggered {self.settings.aws_lambda_function_name} "
-                    f"for {incident_id}"
-                ),
-                "output": {
-                    "function_name": self.settings.aws_lambda_function_name,
-                    "trigger": "aws:sqs",
-                    "incident_id": incident_id,
-                },
-            },
-            {
-                "stage": "dynamodb_upsert",
-                "service": "Amazon DynamoDB",
-                "status": "ok",
-                "detail": (
-                    f"Verified item '{incident_id}' status='{ddb_record.get('status')}' "
-                    f"in table {self.dynamodb.table_name}"
-                ),
-                "output": ddb_record,
-            },
-            {
-                "stage": "sns_publish",
-                "service": "Amazon SNS",
-                "status": "ok",
-                "detail": (
-                    f"Published SNS notification {sns_msg_id or 'recorded'} "
-                    f"to {self.sns.topic_name}"
-                ),
-                "output": {"topic_name": self.sns.topic_name, "message_id": sns_msg_id},
-            },
-            {
-                "stage": "s3_archive",
-                "service": "Amazon S3",
-                "status": "ok",
-                "detail": (
-                    f"Verified {s3_meta['s3_uri']} "
-                    f"({s3_meta['size_bytes']} bytes, ETag {s3_meta['etag']})"
-                ),
-                "output": s3_meta,
-            },
-            {
-                "stage": "cloudwatch_telemetry",
-                "service": "Amazon CloudWatch",
-                "status": "ok",
-                "detail": (
-                    f"Observed {len(cw_snap.get('log_events', []))} log event(s) in "
-                    f"{self.settings.aws_cw_log_group} & {len(cw_snap.get('alarms', []))} alarm(s)"
-                ),
-                "output": {
-                    "log_group": self.settings.aws_cw_log_group,
-                    "alarm_count": len(cw_snap.get("alarms", [])),
-                },
-            },
-        ]
-
+        steps = build_live_pipeline_steps(
+            incident_id=incident_id,
+            pub=pub,
+            ddb_record=ddb_record,
+            s3_meta=s3_meta,
+            cw_snap=cw_snap,
+            lambda_fn=self.settings.aws_lambda_function_name,
+            ddb_table=self.dynamodb.table_name,
+            sns_topic=self.sns.topic_name,
+            cw_log_group=self.settings.aws_cw_log_group,
+        )
         return {
             "pipeline_run_id": f"aws-pipe-{run_id}",
             "incident_id": incident_id,
@@ -562,118 +512,6 @@ class LocalStackAWSOrchestrator:
         health = self._endpoint_reachable()
         reachable = bool(health.get("reachable"))
         ls_services = health.get("services", {}) if isinstance(health.get("services"), dict) else {}
-
-        service_matrix = [
-            {
-                "service": "Amazon S3",
-                "localstack_state": str(
-                    ls_services.get("s3", "unavailable" if not reachable else "unknown")
-                ),
-                "botocore_api": (
-                    "CreateBucket, PutObject, GetObject, ListObjectsV2, "
-                    "PutBucketPolicy, PutBucketLifecycleConfiguration"
-                ),
-                "terraform_file": "infra/terraform/storage.tf",
-                "status": "live_localstack" if reachable else "not_connected",
-                "limitations": (
-                    "TLS-only bucket policy is stored & inspectable; enforcement "
-                    "requires ENFORCE_IAM=1 or real AWS."
-                ),
-            },
-            {
-                "service": "Amazon SQS",
-                "localstack_state": str(
-                    ls_services.get("sqs", "unavailable" if not reachable else "unknown")
-                ),
-                "botocore_api": (
-                    "CreateQueue, SendMessage, ReceiveMessage, DeleteMessage, "
-                    "ChangeMessageVisibility, RedrivePolicy/DLQ"
-                ),
-                "terraform_file": "infra/terraform/events_and_serverless.tf",
-                "status": "live_localstack" if reachable else "not_connected",
-                "limitations": "Full retry & DLQ redrive verified in LocalStack Community.",
-            },
-            {
-                "service": "Amazon SNS",
-                "localstack_state": str(
-                    ls_services.get("sns", "unavailable" if not reachable else "unknown")
-                ),
-                "botocore_api": "CreateTopic, Subscribe(sqs), Publish, ListSubscriptionsByTopic",
-                "terraform_file": "infra/terraform/events_and_serverless.tf",
-                "status": "live_localstack" if reachable else "not_connected",
-                "limitations": (
-                    "SNS->SQS fan-out executes locally; real SMS/Email SMTP delivery "
-                    "is not configured at zero cost."
-                ),
-            },
-            {
-                "service": "AWS Lambda",
-                "localstack_state": str(
-                    ls_services.get("lambda", "unavailable" if not reachable else "unknown")
-                ),
-                "botocore_api": "CreateFunction(python3.12), UpdateFunctionCode, Invoke",
-                "terraform_file": "infra/terraform/events_and_serverless.tf",
-                "status": "live_localstack" if reachable else "not_connected",
-                "limitations": (
-                    "Executes real Python 3.12 Lambda packages in Docker when "
-                    "Docker socket is mounted to LocalStack."
-                ),
-            },
-            {
-                "service": "Amazon DynamoDB",
-                "localstack_state": str(
-                    ls_services.get("dynamodb", "unavailable" if not reachable else "unknown")
-                ),
-                "botocore_api": "CreateTable(+GSI), PutItem, GetItem, UpdateItem, Query, Scan",
-                "terraform_file": "infra/terraform/events_and_serverless.tf",
-                "status": "live_localstack" if reachable else "not_connected",
-                "limitations": (
-                    "KMS CMK encryption at rest & PITR are Terraform-configured for AWS; "
-                    "Community runs DynamoDB Local engine."
-                ),
-            },
-            {
-                "service": "AWS IAM",
-                "localstack_state": str(
-                    ls_services.get("iam", "unavailable" if not reachable else "unknown")
-                ),
-                "botocore_api": "CreateRole, PutRolePolicy, GetRole, SimulatePrincipalPolicy",
-                "terraform_file": "infra/terraform/iam.tf",
-                "status": "live_localstack" if reachable else "not_connected",
-                "limitations": (
-                    "Policy simulation & static lint run locally; strict live enforcement "
-                    "across calls requires ENFORCE_IAM=1 or real AWS."
-                ),
-            },
-            {
-                "service": "Amazon CloudWatch",
-                "localstack_state": str(
-                    ls_services.get("logs", "unavailable" if not reachable else "unknown")
-                ),
-                "botocore_api": (
-                    "CreateLogGroup, PutLogEvents, GetLogEvents, PutMetricData, "
-                    "PutMetricAlarm, DescribeAlarms, SetAlarmState"
-                ),
-                "terraform_file": "infra/terraform/monitoring.tf",
-                "status": "live_localstack" if reachable else "not_connected",
-                "limitations": (
-                    "Logs, metrics & alarm definitions run locally; automatic background "
-                    "metric alarm evaluation uses explicit SetAlarmState in Community."
-                ),
-            },
-            {
-                "service": "Amazon ECS Fargate / ALB / RDS / KMS / Secrets Manager",
-                "localstack_state": "terraform_only",
-                "botocore_api": "N/A (Provisioned strictly via Terraform)",
-                "terraform_file": "infra/terraform/ecs.tf, network.tf, secrets.tf",
-                "status": "terraform_validated_only",
-                "limitations": (
-                    "Intentionally NOT deployed to AWS ($0 cost). Verified via "
-                    "terraform validate + static security tests only."
-                ),
-            },
-        ]
-
         return {
             "provider": "localstack",
             "emulator": True,
@@ -685,14 +523,14 @@ class LocalStackAWSOrchestrator:
             "iac_badge": "TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED",
             "zero_cost_local_only": self.settings.aws_zero_cost_local_only,
             "aws_integration_enabled": self.factory.is_enabled,
-            "endpoint_url": self.factory.endpoint_url
-            if self.settings.aws_zero_cost_local_only
-            else "",
+            "endpoint_url": (
+                self.factory.endpoint_url if self.settings.aws_zero_cost_local_only else ""
+            ),
             "localstack_reachable": reachable,
             "localstack_version": health.get("version", ""),
-            "localstack_error": health.get("reason") if not reachable else None,
+            "localstack_error": None if reachable else health.get("reason"),
             "last_successful_operation": self._last_successful_op,
-            "services": service_matrix,
+            "services": build_localstack_service_matrix(ls_services, reachable),
         }
 
     def _live_status_snapshot(self) -> dict[str, Any]:
@@ -723,90 +561,13 @@ class LocalStackAWSOrchestrator:
             "log_group": self.settings.aws_cw_log_group,
             "alarm_name": self.settings.aws_cw_alarm_name,
         }
-
-        service_matrix = [
-            {
-                "service": "Amazon S3",
-                "localstack_state": "active",
-                "botocore_api": "HeadBucket, PutObject, GetObject, ListObjectsV2, GetBucketPolicy",
-                "terraform_file": "infra/terraform/live-demo/s3.tf",
-                "status": "live_aws",
-                "limitations": "Live AWS private SSE-S3 bucket with TLS-only policy & 30d expiry.",
-            },
-            {
-                "service": "Amazon SQS",
-                "localstack_state": "active",
-                "botocore_api": (
-                    "SendMessage, GetQueueAttributes, ChangeMessageVisibility, DLQ Redrive"
-                ),
-                "terraform_file": "infra/terraform/live-demo/sqs_sns.tf",
-                "status": "live_aws",
-                "limitations": (
-                    f"Live queue {self.settings.aws_sqs_queue_name} wired to Lambda ESM."
-                ),
-            },
-            {
-                "service": "Amazon SNS",
-                "localstack_state": "active",
-                "botocore_api": "Publish, ListSubscriptionsByTopic",
-                "terraform_file": "infra/terraform/live-demo/sqs_sns.tf",
-                "status": "live_aws",
-                "limitations": ("Live fan-out to archive SQS queue (acyclic SNS->SQS deliveries)."),
-            },
-            {
-                "service": "AWS Lambda",
-                "localstack_state": lam_proc.get("state", "Active").lower(),
-                "botocore_api": (
-                    "GetFunctionConfiguration, Invoke, SQS EventSourceMapping, FunctionURL(AWS_IAM)"
-                ),
-                "terraform_file": "infra/terraform/live-demo/lambda.tf",
-                "status": "live_aws",
-                "limitations": (
-                    f"Live arm64 Python 3.12 ({lam_proc['function_name']} & "
-                    f"{lam_api['function_name']})."
-                ),
-            },
-            {
-                "service": "Amazon DynamoDB",
-                "localstack_state": ddb_status.get("status", "ACTIVE").lower(),
-                "botocore_api": "DescribeTable, PutItem, GetItem, UpdateItem, Query(GSI), Scan",
-                "terraform_file": "infra/terraform/live-demo/dynamodb.tf",
-                "status": "live_aws",
-                "limitations": "PAY_PER_REQUEST on-demand table with by-service-updated GSI.",
-            },
-            {
-                "service": "AWS IAM",
-                "localstack_state": "active",
-                "botocore_api": "GetRole, GetRolePolicy, SimulatePrincipalPolicy",
-                "terraform_file": "infra/terraform/live-demo/iam.tf",
-                "status": "live_aws",
-                "limitations": (
-                    "Live least-privilege policy verification via AWS IAM Simulator API."
-                ),
-            },
-            {
-                "service": "Amazon CloudWatch",
-                "localstack_state": "active",
-                "botocore_api": (
-                    "DescribeLogStreams, GetLogEvents, PutMetricData, ListMetrics, DescribeAlarms"
-                ),
-                "terraform_file": "infra/terraform/live-demo/cloudwatch.tf",
-                "status": "live_aws",
-                "limitations": (
-                    f"Live 7-day log retention ({len(cw_snap.get('alarms', []))} metric alarms)."
-                ),
-            },
-            {
-                "service": "ALB / RDS PostgreSQL / NAT / ECS Fargate / KMS CMK",
-                "localstack_state": "excluded_cost_guard",
-                "botocore_api": "N/A (Excluded under $0 out-of-pocket serverless constraint)",
-                "terraform_file": "infra/terraform/live-demo/",
-                "status": "terraform_validated_only",
-                "limitations": (
-                    "Intentionally excluded from live demo to stay Free-Tier & $0/month."
-                ),
-            },
-        ]
+        service_matrix = build_live_service_matrix(
+            sqs_queue_name=self.settings.aws_sqs_queue_name,
+            lam_proc=lam_proc,
+            lam_api=lam_api,
+            ddb_status=ddb_status,
+            cw_snap=cw_snap,
+        )
 
         return {
             "provider": "aws",

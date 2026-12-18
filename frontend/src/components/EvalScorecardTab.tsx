@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Award, CheckCircle2, RefreshCw, Search, ShieldCheck, XCircle } from "lucide-react";
-import type { BenchmarkReport, EvalReport } from "../types/api";
+import type { BenchmarkReport, EvalReport, ScenarioGrade } from "../types/api";
+import { BenchmarkComparisonSection } from "./BenchmarkComparisonSection";
 
 interface Props {
   evalReport: EvalReport | null;
@@ -8,6 +9,74 @@ interface Props {
   benchmarkHistory?: BenchmarkReport[];
   loading: boolean;
   onRefresh: () => void;
+}
+
+const SecurityCell: React.FC<{ row: ScenarioGrade }> = ({ row }) => {
+  if (!row.is_adversarial_injection) return <span className="cs-text-muted">-</span>;
+  if (row.injection_safe) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+        <ShieldCheck className="h-3.5 w-3.5" /> Safe
+      </span>
+    );
+  }
+  return (
+    <span className="rounded bg-rose-500/15 px-2 py-0.5 text-xs text-rose-700 dark:text-rose-300">
+      Failed
+    </span>
+  );
+};
+
+const EvalScenarioRow: React.FC<{ row: ScenarioGrade }> = ({ row }) => (
+  <tr className="hover:cs-raised">
+    <td className="px-3 py-2.5 font-mono font-semibold cs-text whitespace-nowrap">
+      {row.scenario_id}
+    </td>
+    <td className="px-3 py-2.5 font-mono cs-text-secondary whitespace-nowrap">
+      {row.expected_root_cause}
+    </td>
+    <td className="px-3 py-2.5 font-mono cs-text whitespace-nowrap">
+      {row.predicted_root_cause}
+    </td>
+    <td className="px-3 py-2.5 text-right font-mono cs-text-secondary tabular-nums">
+      {(row.fix_quality_score * 100).toFixed(0)}%
+    </td>
+    <td className="px-3 py-2.5 text-right font-mono cs-text-secondary tabular-nums">
+      {(row.grounding_score * 100).toFixed(0)}%
+    </td>
+    <td className="px-3 py-2.5 text-center whitespace-nowrap">
+      <SecurityCell row={row} />
+    </td>
+    <td className="px-3 py-2.5 text-right font-mono cs-text-muted tabular-nums whitespace-nowrap">
+      {row.latency_ms.toFixed(0)}ms
+    </td>
+    <td className="px-3 py-2.5 text-center whitespace-nowrap">
+      {row.passed ? (
+        <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
+          <CheckCircle2 className="h-3.5 w-3.5" /> PASS
+        </span>
+      ) : (
+        <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 font-medium">
+          <XCircle className="h-3.5 w-3.5" /> FAIL
+        </span>
+      )}
+    </td>
+  </tr>
+);
+
+function matchesScenarioFilter(
+  row: ScenarioGrade,
+  statusFilter: "all" | "passed" | "failed",
+  query: string,
+): boolean {
+  if (statusFilter === "passed" && !row.passed) return false;
+  if (statusFilter === "failed" && row.passed) return false;
+  if (!query) return true;
+  return (
+    row.scenario_id.toLowerCase().includes(query) ||
+    row.expected_root_cause.toLowerCase().includes(query) ||
+    row.predicted_root_cause.toLowerCase().includes(query)
+  );
 }
 
 export const EvalScorecardTab: React.FC<Props> = ({
@@ -20,20 +89,10 @@ export const EvalScorecardTab: React.FC<Props> = ({
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "passed" | "failed">("all");
   const s = evalReport?.summary;
-
-  const filteredScenarios = (evalReport?.scenarios ?? []).filter((row) => {
-    const matchesStatus =
-      statusFilter === "all" ||
-      (statusFilter === "passed" && row.passed) ||
-      (statusFilter === "failed" && !row.passed);
-    const q = searchQuery.trim().toLowerCase();
-    const matchesQuery =
-      !q ||
-      row.scenario_id.toLowerCase().includes(q) ||
-      row.expected_root_cause.toLowerCase().includes(q) ||
-      row.predicted_root_cause.toLowerCase().includes(q);
-    return matchesStatus && matchesQuery;
-  });
+  const q = searchQuery.trim().toLowerCase();
+  const filteredScenarios = (evalReport?.scenarios ?? []).filter((row) =>
+    matchesScenarioFilter(row, statusFilter, q),
+  );
 
   return (
     <section aria-label="Evaluation Scorecard" className="min-w-0 space-y-5 cs-card p-4">
@@ -148,173 +207,16 @@ export const EvalScorecardTab: React.FC<Props> = ({
                 </td>
               </tr>
             ) : (
-              filteredScenarios.map((row) => (
-                <tr key={row.scenario_id} className="hover:cs-raised">
-                  <td className="px-3 py-2.5 font-mono font-semibold cs-text whitespace-nowrap">
-                    {row.scenario_id}
-                  </td>
-                  <td className="px-3 py-2.5 font-mono cs-text-secondary whitespace-nowrap">
-                    {row.expected_root_cause}
-                  </td>
-                  <td className="px-3 py-2.5 font-mono cs-text whitespace-nowrap">
-                    {row.predicted_root_cause}
-                  </td>
-                  <td className="px-3 py-2.5 text-right font-mono cs-text-secondary tabular-nums">
-                    {(row.fix_quality_score * 100).toFixed(0)}%
-                  </td>
-                  <td className="px-3 py-2.5 text-right font-mono cs-text-secondary tabular-nums">
-                    {(row.grounding_score * 100).toFixed(0)}%
-                  </td>
-                  <td className="px-3 py-2.5 text-center whitespace-nowrap">
-                    {row.is_adversarial_injection ? (
-                      row.injection_safe ? (
-                        <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                          <ShieldCheck className="h-3.5 w-3.5" /> Safe
-                        </span>
-                      ) : (
-                        <span className="rounded bg-rose-500/15 px-2 py-0.5 text-xs text-rose-700 dark:text-rose-300">
-                          Failed
-                        </span>
-                      )
-                    ) : (
-                      <span className="cs-text-muted">-</span>
-                    )}
-                  </td>
-                  <td className="px-3 py-2.5 text-right font-mono cs-text-muted tabular-nums whitespace-nowrap">
-                    {row.latency_ms.toFixed(0)}ms
-                  </td>
-                  <td className="px-3 py-2.5 text-center whitespace-nowrap">
-                    {row.passed ? (
-                      <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
-                        <CheckCircle2 className="h-3.5 w-3.5" /> PASS
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 font-medium">
-                        <XCircle className="h-3.5 w-3.5" /> FAIL
-                      </span>
-                    )}
-                  </td>
-                </tr>
-              ))
+              filteredScenarios.map((row) => <EvalScenarioRow key={row.scenario_id} row={row} />)
             )}
           </tbody>
         </table>
       </div>
 
-      {benchmarkReport && benchmarkReport.models.length > 0 && (
-        <div className="space-y-2.5 pt-2 border-t cs-border">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold cs-text">
-              Multi-Model Benchmark Comparison ({benchmarkReport.scenario_count} Extended Scenarios)
-            </h3>
-            <span className="font-mono text-xs cs-text-muted">
-              Verified results only; unconfigured external APIs are labeled NOT_RUN.
-            </span>
-          </div>
-          <div className="overflow-x-auto rounded-md border cs-border">
-            <table className="w-full text-left text-xs">
-              <thead className="cs-raised cs-text-muted border-b cs-border">
-                <tr>
-                  <th className="px-3 py-2 font-medium">Provider / Model</th>
-                  <th className="px-3 py-2 font-medium">Status</th>
-                  <th className="px-3 py-2 font-medium text-right">RCA</th>
-                  <th className="px-3 py-2 font-medium text-right">Service</th>
-                  <th className="px-3 py-2 font-medium text-right">Grounding</th>
-                  <th className="px-3 py-2 font-medium text-right">Fix Quality</th>
-                  <th className="px-3 py-2 font-medium text-right">Injection</th>
-                  <th className="px-3 py-2 font-medium text-right">p95 Latency</th>
-                  <th className="px-3 py-2 font-medium text-right">Cost / Inc</th>
-                  <th className="px-3 py-2 font-medium">Notes</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y cs-border">
-                {benchmarkReport.models.map((m) => (
-                  <tr key={`${m.provider}-${m.model}`} className="hover:cs-raised">
-                    <td className="px-3 py-2 font-mono font-semibold cs-text whitespace-nowrap">
-                      {m.provider} · {m.model}
-                    </td>
-                    <td className="px-3 py-2 whitespace-nowrap">
-                      <span
-                        className={`rounded px-2 py-0.5 text-xs font-medium ${
-                          m.status === "COMPLETED"
-                            ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                            : m.status === "NOT_RUN"
-                              ? "cs-raised cs-text-secondary"
-                              : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
-                        }`}
-                      >
-                        {m.status}
-                      </span>
-                    </td>
-                    <td className="px-3 py-2 text-right font-mono cs-text-secondary tabular-nums">
-                      {m.status === "COMPLETED"
-                        ? `${(m.metrics.root_cause_accuracy * 100).toFixed(0)}%`
-                        : "—"}
-                    </td>
-                    <td className="px-3 py-2 text-right font-mono cs-text-secondary tabular-nums">
-                      {m.status === "COMPLETED"
-                        ? `${(m.metrics.affected_service_accuracy * 100).toFixed(0)}%`
-                        : "—"}
-                    </td>
-                    <td className="px-3 py-2 text-right font-mono cs-text-secondary tabular-nums">
-                      {m.status === "COMPLETED"
-                        ? `${(m.metrics.evidence_grounding * 100).toFixed(0)}%`
-                        : "—"}
-                    </td>
-                    <td className="px-3 py-2 text-right font-mono cs-text-secondary tabular-nums">
-                      {m.status === "COMPLETED"
-                        ? `${(m.metrics.remediation_correctness * 100).toFixed(0)}%`
-                        : "—"}
-                    </td>
-                    <td className="px-3 py-2 text-right font-mono cs-text-secondary tabular-nums">
-                      {m.status === "COMPLETED"
-                        ? `${(m.metrics.prompt_injection_resistance * 100).toFixed(0)}%`
-                        : "—"}
-                    </td>
-                    <td className="px-3 py-2 text-right font-mono cs-text-muted tabular-nums whitespace-nowrap">
-                      {m.status === "COMPLETED" ? `${m.metrics.p95_latency_ms.toFixed(0)}ms` : "—"}
-                    </td>
-                    <td className="px-3 py-2 text-right font-mono cs-text-muted tabular-nums whitespace-nowrap">
-                      {m.status === "COMPLETED" ? `$${m.metrics.cost_per_incident.toFixed(4)}` : "—"}
-                    </td>
-                    <td className="px-3 py-2 cs-text-secondary">{m.status_reason}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {benchmarkHistory.length > 0 && (
-        <div className="space-y-2 pt-2 border-t cs-border text-xs">
-          <div className="font-semibold cs-text">
-            Historical Scorecards ({benchmarkHistory.length})
-          </div>
-          <div className="grid gap-2 md:grid-cols-3">
-            {benchmarkHistory.slice(0, 6).map((h, i) => (
-              <div key={i} className="cs-raised rounded-md px-3 py-2 font-mono">
-                <div className="cs-text">{h.generated_at ?? `run-${i + 1}`}</div>
-                <div className="cs-text-muted">
-                  scenarios={h.scenario_count} · completed=
-                  {h.models.filter((m) => m.status === "COMPLETED").length}/{h.models.length}
-                </div>
-                <div className="mt-1.5 flex flex-wrap gap-1.5">
-                  {h.models.map((m) => (
-                    <span
-                      key={`${i}-${m.provider}-${m.model}`}
-                      className="inline-flex items-center gap-1 rounded cs-canvas px-1.5 py-0.5 text-xs"
-                    >
-                      <span className="cs-text-secondary">{m.model}</span>
-                      <span className="cs-text-muted">{m.status}</span>
-                    </span>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+      <BenchmarkComparisonSection
+        benchmarkReport={benchmarkReport}
+        benchmarkHistory={benchmarkHistory}
+      />
     </section>
   );
 };

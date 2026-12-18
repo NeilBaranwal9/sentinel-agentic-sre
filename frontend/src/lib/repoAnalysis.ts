@@ -56,41 +56,25 @@ function detectStackSignals(language: string, paths: string[]): string[] {
   return Array.from(signals);
 }
 
-export function analyzeRepositoryTree(
-  workspace: RepoWorkspace,
-  pastedLogs?: string,
-): RepoAnalysisSummary {
-  const files = workspace.files ?? [];
-  const paths = files.map((f) => f.path);
+function buildLogFinding(files: RepoFileEntry[], pastedLogs?: string): RepoFinding | null {
+  if (!pastedLogs || !pastedLogs.trim()) return null;
+  const cls = classifyLogsDeterministically(pastedLogs);
+  const matchedPath = pickBestTargetFileForLogs(files, pastedLogs);
+  return {
+    id: `finding-logs-${cls.category}`,
+    severity: "critical",
+    category: cls.category,
+    title: `Log Triage Signal: ${cls.category.replace(/_/g, " ")}`,
+    description: cls.summary,
+    filePath: matchedPath,
+    suggestedAction: "Inspect root-cause trace and review generated SHA-256 remediation patch.",
+    source: "log_triage",
+  };
+}
 
-  const sourceFiles = paths.filter((p) => SOURCE_RE.test(p) && !TEST_RE.test(p));
-  const testFiles = paths.filter((p) => TEST_RE.test(p));
-  const ciFiles = paths.filter((p) => CI_RE.test(p));
-  const infraFiles = paths.filter((p) => INFRA_RE.test(p));
-  const configFiles = paths.filter((p) => CONFIG_RE.test(p));
-  const entryPoints = paths.filter((p) => ENTRY_RE.test(p)).slice(0, 8);
-  const stackSignals = detectStackSignals(workspace.language, paths);
-
-  const findings: RepoFinding[] = [];
-  const primaryConfig = configFiles[0] || entryPoints[0] || paths[0] || "README.md";
-
-  if (pastedLogs && pastedLogs.trim()) {
-    const cls = classifyLogsDeterministically(pastedLogs);
-    const matchedPath = pickBestTargetFileForLogs(files, pastedLogs);
-    findings.push({
-      id: `finding-logs-${cls.category}`,
-      severity: "critical",
-      category: cls.category,
-      title: `Log Triage Signal: ${cls.category.replace(/_/g, " ")}`,
-      description: cls.summary,
-      filePath: matchedPath,
-      suggestedAction: "Inspect root-cause trace and review generated SHA-256 remediation patch.",
-      source: "log_triage",
-    });
-  }
-
+function buildCiFinding(ciFiles: string[], primaryConfig: string): RepoFinding {
   if (ciFiles.length === 0) {
-    findings.push({
+    return {
       id: "finding-missing-ci",
       severity: "high",
       category: "ci_cd_coverage",
@@ -100,33 +84,27 @@ export function analyzeRepositoryTree(
       filePath: primaryConfig,
       suggestedAction: "Add an automated CI workflow enforcing typechecks and regression suites.",
       source: "static_scan",
-    });
-  } else {
-    findings.push({
-      id: "finding-ci-hardening",
-      severity: "info",
-      category: "ci_cd_coverage",
-      title: `CI pipeline verified (${ciFiles.length} workflow file${ciFiles.length === 1 ? "" : "s"})`,
-      description: `Detected automated workflow configuration (${ciFiles.slice(0, 2).join(", ")}). Click Investigate to audit timeout/failure handling.`,
-      filePath: ciFiles[0],
-      suggestedAction: "Audit job timeouts, caching, and lockfile reproducibility.",
-      source: "static_scan",
-    });
+    };
   }
+  return {
+    id: "finding-ci-hardening",
+    severity: "info",
+    category: "ci_cd_coverage",
+    title: `CI pipeline verified (${ciFiles.length} workflow file${ciFiles.length === 1 ? "" : "s"})`,
+    description: `Detected automated workflow configuration (${ciFiles.slice(0, 2).join(", ")}). Click Investigate to audit timeout/failure handling.`,
+    filePath: ciFiles[0],
+    suggestedAction: "Audit job timeouts, caching, and lockfile reproducibility.",
+    source: "static_scan",
+  };
+}
 
-  if (testFiles.length === 0 && sourceFiles.length > 0) {
-    findings.push({
-      id: "finding-missing-tests",
-      severity: "high",
-      category: "test_coverage",
-      title: "No automated test files indexed",
-      description: `Found ${sourceFiles.length} source file(s) with no matching tests/, __tests__/, *.test.*, or *_test.* paths.`,
-      filePath: entryPoints[0] || sourceFiles[0],
-      suggestedAction: "Generate baseline unit/regression test coverage for the primary module.",
-      source: "static_scan",
-    });
-  }
-
+function collectHygieneFindings(
+  paths: string[],
+  defaultBranch: string,
+  configFiles: string[],
+  infraFiles: string[],
+): RepoFinding[] {
+  const findings: RepoFinding[] = [];
   const dockerFile = paths.find((p) => /(^|\/)Dockerfile/i.test(p));
   const hasDockerIgnore = paths.some((p) => /(^|\/)\.dockerignore$/i.test(p));
   if (dockerFile && !hasDockerIgnore) {
@@ -142,15 +120,14 @@ export function analyzeRepositoryTree(
     });
   }
 
-  const hasEnvFile = paths.some((p) => /(^|\/)\.env$/i.test(p));
-  if (hasEnvFile) {
-    const envPath = paths.find((p) => /(^|\/)\.env$/i.test(p)) || ".env";
+  const envPath = paths.find((p) => /(^|\/)\.env$/i.test(p));
+  if (envPath) {
     findings.push({
       id: "finding-committed-env",
       severity: "critical",
       category: "bad_config_env",
       title: "Tracked .env file found in repository tree",
-      description: `Detected tracked '${envPath}' in branch '${workspace.defaultBranch}'. Live environment files should be gitignored in favor of .env.example.`,
+      description: `Detected tracked '${envPath}' in branch '${defaultBranch}'. Live environment files should be gitignored in favor of .env.example.`,
       filePath: envPath,
       suggestedAction: "Replace raw .env config references with explicit env lookup validation.",
       source: "static_scan",
@@ -184,6 +161,44 @@ export function analyzeRepositoryTree(
       source: "static_scan",
     });
   }
+  return findings;
+}
+
+export function analyzeRepositoryTree(
+  workspace: RepoWorkspace,
+  pastedLogs?: string,
+): RepoAnalysisSummary {
+  const files = workspace.files ?? [];
+  const paths = files.map((f) => f.path);
+
+  const sourceFiles = paths.filter((p) => SOURCE_RE.test(p) && !TEST_RE.test(p));
+  const testFiles = paths.filter((p) => TEST_RE.test(p));
+  const ciFiles = paths.filter((p) => CI_RE.test(p));
+  const infraFiles = paths.filter((p) => INFRA_RE.test(p));
+  const configFiles = paths.filter((p) => CONFIG_RE.test(p));
+  const entryPoints = paths.filter((p) => ENTRY_RE.test(p)).slice(0, 8);
+  const stackSignals = detectStackSignals(workspace.language, paths);
+
+  const primaryConfig = configFiles[0] || entryPoints[0] || paths[0] || "README.md";
+  const findings: RepoFinding[] = [];
+  const logFinding = buildLogFinding(files, pastedLogs);
+  if (logFinding) findings.push(logFinding);
+  findings.push(buildCiFinding(ciFiles, primaryConfig));
+
+  if (testFiles.length === 0 && sourceFiles.length > 0) {
+    findings.push({
+      id: "finding-missing-tests",
+      severity: "high",
+      category: "test_coverage",
+      title: "No automated test files indexed",
+      description: `Found ${sourceFiles.length} source file(s) with no matching tests/, __tests__/, *.test.*, or *_test.* paths.`,
+      filePath: entryPoints[0] || sourceFiles[0],
+      suggestedAction: "Generate baseline unit/regression test coverage for the primary module.",
+      source: "static_scan",
+    });
+  }
+
+  findings.push(...collectHygieneFindings(paths, workspace.defaultBranch, configFiles, infraFiles));
 
   return {
     repoFullName: workspace.fullName,

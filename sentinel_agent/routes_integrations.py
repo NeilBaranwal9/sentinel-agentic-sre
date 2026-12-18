@@ -23,6 +23,88 @@ from sentinel_agent.security import log_structured_audit, require_operator
 from sentinel_agent.store import EventBroker, IncidentStore
 
 
+def _resolve_pr_target_repo(req: CreateDraftPRRequest, settings: Settings) -> str:
+    allowed_list = [r.strip() for r in settings.github_allowed_repos.split(",") if r.strip()]
+    target_repo = (req.repo or (allowed_list[0] if allowed_list else "")).strip()
+    if not target_repo:
+        raise HTTPException(
+            status_code=400,
+            detail="Repository slug is required (pass 'repo' or configure GITHUB_ALLOWED_REPOS).",
+        )
+    return target_repo
+
+
+def _record_pr_persistence(
+    *,
+    store: IncidentStore,
+    broker: EventBroker,
+    settings: Settings,
+    request: Request,
+    op_actor: str,
+    proposal: Any,
+    incident: Any,
+    pr: GitHubPRRecord,
+    actor: str,
+) -> None:
+    proposal.status = "pr_opened"
+    store.save_remediation(proposal)
+    store.save_github_pr(pr)
+    store.append_audit_event(
+        incident_id=incident.incident_id,
+        actor=actor,
+        action="github_draft_pr_created",
+        detail=json.dumps(
+            {
+                "proposal_id": proposal.proposal_id,
+                "pr_number": pr.pr_number,
+                "pr_url": pr.pr_url,
+                "branch": pr.branch,
+                "commit_sha": pr.commit_sha,
+            }
+        ),
+    )
+    log_structured_audit(
+        event_type="github_draft_pr_created",
+        actor=op_actor,
+        role="operator",
+        request=request,
+        status_code=200,
+        cfg=settings,
+        incident_id=incident.incident_id,
+        detail=f"Opened draft PR #{pr.pr_number} on {pr.repo} ({pr.branch})",
+    )
+    broker.publish(incident.incident_id, "github_pr_created", pr.model_dump(mode="json"))
+
+
+def _record_pagerduty_event(
+    store: IncidentStore,
+    incident_id: str,
+    actor: str,
+    event_type: str,
+    event_id: Any,
+) -> None:
+    if not incident_id or store.get_incident(incident_id) is None:
+        return
+    store.append_audit_event(
+        incident_id=incident_id,
+        actor=actor,
+        action=f"pagerduty_{event_type}",
+        detail=json.dumps({"event_type": event_type, "source": "pagerduty_webhook"}),
+    )
+    store.save_delivery(
+        NotificationDelivery(
+            delivery_id=f"dlv-{uuid.uuid4().hex[:10]}",
+            incident_id=incident_id,
+            channel="pagerduty",
+            event_type=event_type,
+            idempotency_key=f"pd-in:{event_id or uuid.uuid4().hex[:12]}",
+            status="received",
+            attempts=1,
+            detail=f"Synced PagerDuty event {event_type}",
+        )
+    )
+
+
 def build_integrations_router(
     *,
     settings: Settings,
@@ -53,16 +135,7 @@ def build_integrations_router(
             )
 
         req = payload or CreateDraftPRRequest()
-        allowed_list = [r.strip() for r in settings.github_allowed_repos.split(",") if r.strip()]
-        target_repo = (req.repo or (allowed_list[0] if allowed_list else "")).strip()
-        if not target_repo:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "Repository slug is required (pass 'repo' or configure GITHUB_ALLOWED_REPOS)."
-                ),
-            )
-
+        target_repo = _resolve_pr_target_repo(req, settings)
         try:
             pr = await github_client.create_draft_pr(
                 incident=incident,
@@ -77,42 +150,20 @@ def build_integrations_router(
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        proposal.status = "pr_opened"
-        store.save_remediation(proposal)
-        store.save_github_pr(pr)
-        store.append_audit_event(
-            incident_id=incident.incident_id,
-            actor=req.actor,
-            action="github_draft_pr_created",
-            detail=json.dumps(
-                {
-                    "proposal_id": proposal.proposal_id,
-                    "pr_number": pr.pr_number,
-                    "pr_url": pr.pr_url,
-                    "branch": pr.branch,
-                    "commit_sha": pr.commit_sha,
-                }
-            ),
-        )
-        log_structured_audit(
-            event_type="github_draft_pr_created",
-            actor=op_actor,
-            role="operator",
+        _record_pr_persistence(
+            store=store,
+            broker=broker,
+            settings=settings,
             request=request,
-            status_code=200,
-            cfg=settings,
-            incident_id=incident.incident_id,
-            detail=f"Opened draft PR #{pr.pr_number} on {pr.repo} ({pr.branch})",
+            op_actor=op_actor,
+            proposal=proposal,
+            incident=incident,
+            pr=pr,
+            actor=req.actor,
         )
-        broker.publish(incident.incident_id, "github_pr_created", pr.model_dump(mode="json"))
-
         if notifications.slack_configured:
             await notifications.notify_slack(
-                incident,
-                "pr_opened",
-                proposal=proposal,
-                pr=pr,
-                idempotency_suffix=pr.pr_id,
+                incident, "pr_opened", proposal=proposal, pr=pr, idempotency_suffix=pr.pr_id
             )
         return pr
 
@@ -193,26 +244,7 @@ def build_integrations_router(
         custom = event.get("data", {}).get("custom_details", {})
         incident_id = str(custom.get("incident_id") or "")
         actor = str(event.get("agent", {}).get("summary") or "pagerduty-webhook")
-
-        if incident_id and store.get_incident(incident_id) is not None:
-            store.append_audit_event(
-                incident_id=incident_id,
-                actor=actor,
-                action=f"pagerduty_{event_type}",
-                detail=json.dumps({"event_type": event_type, "source": "pagerduty_webhook"}),
-            )
-            store.save_delivery(
-                NotificationDelivery(
-                    delivery_id=f"dlv-{uuid.uuid4().hex[:10]}",
-                    incident_id=incident_id,
-                    channel="pagerduty",
-                    event_type=event_type,
-                    idempotency_key=f"pd-in:{event.get('id') or uuid.uuid4().hex[:12]}",
-                    status="received",
-                    attempts=1,
-                    detail=f"Synced PagerDuty event {event_type}",
-                )
-            )
+        _record_pagerduty_event(store, incident_id, actor, event_type, event.get("id"))
         return {"status": "synced", "event_type": event_type, "incident_id": incident_id}
 
     return router

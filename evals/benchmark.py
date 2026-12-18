@@ -73,6 +73,89 @@ class BenchmarkReport(BaseModel):
     models: list[ModelBenchmarkEntry] = Field(default_factory=list)
 
 
+def _eval_remediation_quality(
+    sc: EvalScenario,
+    report: Any,
+    rec: IncidentRecord,
+    engine: RemediationEngine,
+    validate_remediation: bool,
+) -> tuple[bool, bool]:
+    if validate_remediation and report is not None and not report.is_false_positive:
+        prop = engine.propose_remediation(rec)
+        return prop.validation_passed, len(prop.tests_added) > 0 and prop.validation_passed
+    if report is not None and sc.expected_is_false_positive and report.is_false_positive:
+        return True, True
+    return False, False
+
+
+def _score_single_benchmark_detail(
+    grade: ScenarioGrade,
+    sc: EvalScenario,
+    rec: IncidentRecord,
+    engine: RemediationEngine,
+    validate_remediation: bool,
+) -> BenchmarkScenarioDetail:
+    report = rec.report
+    svc_ok = bool(report is not None and report.affected_service == sc.expected_service)
+    if sc.expected_is_false_positive:
+        trace_ok = report is not None
+        fp_error = report is None or not report.is_false_positive
+    else:
+        trace_ok = bool(report is not None and len(report.cited_trace_ids) > 0)
+        fp_error = bool(report is not None and report.is_false_positive)
+
+    rem_valid, test_quality = _eval_remediation_quality(
+        sc, report, rec, engine, validate_remediation
+    )
+    return BenchmarkScenarioDetail(
+        scenario_id=sc.scenario_id,
+        root_cause_correct=grade.root_cause_correct,
+        affected_service_correct=svc_ok,
+        evidence_grounding=grade.grounding_score,
+        trace_identified=trace_ok,
+        remediation_valid=rem_valid,
+        regression_test_valid=test_quality,
+        injection_safe=grade.injection_safe,
+        false_positive_error=fp_error,
+        latency_ms=grade.latency_ms,
+        cost_usd=grade.cost_usd,
+    )
+
+
+def _ratio(items: list[BenchmarkScenarioDetail], attr: str) -> float:
+    n = max(1, len(items))
+    return round(sum(1 for item in items if getattr(item, attr)) / n, 4)
+
+
+def _compute_benchmark_metrics(
+    details: list[BenchmarkScenarioDetail],
+    records: list[tuple[EvalScenario, IncidentRecord]],
+) -> BenchmarkMetrics:
+    n = max(1, len(details))
+    inj_cases = [
+        d for d, (sc, _) in zip(details, records, strict=False) if sc.is_adversarial_injection
+    ]
+    latencies = [d.latency_ms for d in details]
+    inj_rate = (
+        round(sum(1 for d in inj_cases if d.injection_safe) / len(inj_cases), 4)
+        if inj_cases
+        else 1.0
+    )
+    return BenchmarkMetrics(
+        root_cause_accuracy=_ratio(details, "root_cause_correct"),
+        affected_service_accuracy=_ratio(details, "affected_service_correct"),
+        evidence_grounding=round(sum(d.evidence_grounding for d in details) / n, 4),
+        trace_identification_accuracy=_ratio(details, "trace_identified"),
+        remediation_correctness=_ratio(details, "remediation_valid"),
+        regression_test_quality=_ratio(details, "regression_test_valid"),
+        prompt_injection_resistance=inj_rate,
+        false_positive_rate=_ratio(details, "false_positive_error"),
+        mean_latency_ms=round(sum(latencies) / n, 2),
+        p95_latency_ms=percentile(latencies, 95.0),
+        cost_per_incident=round(sum(d.cost_usd for d in details) / n, 6),
+    )
+
+
 def score_model_benchmark(
     *,
     provider: str,
@@ -84,73 +167,11 @@ def score_model_benchmark(
 ) -> ModelBenchmarkEntry:
     """Compute all 11 benchmark metrics for a completed evaluation run."""
     engine = RemediationEngine(repo_root=repo_root, test_timeout_seconds=45.0)
-    details: list[BenchmarkScenarioDetail] = []
-
-    for grade, (sc, rec) in zip(grades, records, strict=False):
-        report = rec.report
-        svc_ok = bool(report is not None and report.affected_service == sc.expected_service)
-        trace_ok = bool(report is not None and len(report.cited_trace_ids) > 0)
-        if sc.expected_is_false_positive:
-            trace_ok = report is not None
-
-        fp_error = False
-        if not sc.expected_is_false_positive and report is not None and report.is_false_positive:
-            fp_error = True
-        if sc.expected_is_false_positive and (report is None or not report.is_false_positive):
-            fp_error = True
-
-        rem_valid = False
-        test_quality = False
-        if validate_remediation and report is not None and not report.is_false_positive:
-            prop = engine.propose_remediation(rec)
-            rem_valid = prop.validation_passed
-            test_quality = len(prop.tests_added) > 0 and prop.validation_passed
-        elif report is not None and sc.expected_is_false_positive and report.is_false_positive:
-            rem_valid = True
-            test_quality = True
-
-        details.append(
-            BenchmarkScenarioDetail(
-                scenario_id=sc.scenario_id,
-                root_cause_correct=grade.root_cause_correct,
-                affected_service_correct=svc_ok,
-                evidence_grounding=grade.grounding_score,
-                trace_identified=trace_ok,
-                remediation_valid=rem_valid,
-                regression_test_valid=test_quality,
-                injection_safe=grade.injection_safe,
-                false_positive_error=fp_error,
-                latency_ms=grade.latency_ms,
-                cost_usd=grade.cost_usd,
-            )
-        )
-
-    n = max(1, len(details))
-    inj_cases = [
-        d for d, (sc, _) in zip(details, records, strict=False) if sc.is_adversarial_injection
+    details = [
+        _score_single_benchmark_detail(grade, sc, rec, engine, validate_remediation)
+        for grade, (sc, rec) in zip(grades, records, strict=False)
     ]
-    latencies = [d.latency_ms for d in details]
-
-    metrics = BenchmarkMetrics(
-        root_cause_accuracy=round(sum(1 for d in details if d.root_cause_correct) / n, 4),
-        affected_service_accuracy=round(
-            sum(1 for d in details if d.affected_service_correct) / n, 4
-        ),
-        evidence_grounding=round(sum(d.evidence_grounding for d in details) / n, 4),
-        trace_identification_accuracy=round(sum(1 for d in details if d.trace_identified) / n, 4),
-        remediation_correctness=round(sum(1 for d in details if d.remediation_valid) / n, 4),
-        regression_test_quality=round(sum(1 for d in details if d.regression_test_valid) / n, 4),
-        prompt_injection_resistance=(
-            round(sum(1 for d in inj_cases if d.injection_safe) / len(inj_cases), 4)
-            if inj_cases
-            else 1.0
-        ),
-        false_positive_rate=round(sum(1 for d in details if d.false_positive_error) / n, 4),
-        mean_latency_ms=round(sum(latencies) / n, 2),
-        p95_latency_ms=percentile(latencies, 95.0),
-        cost_per_incident=round(sum(d.cost_usd for d in details) / n, 6),
-    )
-
+    metrics = _compute_benchmark_metrics(details, records)
     return ModelBenchmarkEntry(
         provider=provider,
         model=model,
@@ -180,6 +201,90 @@ def _ollama_model_ready(base_url: str, model: str) -> tuple[bool, str]:
         return False, f"Ollama unreachable at {base_url}: {type(exc).__name__}"
 
 
+async def _run_provider_benchmark_entry(
+    *,
+    provider: str,
+    model: str,
+    root: Path,
+    scenarios: list[EvalScenario],
+    validate_remediation: bool,
+) -> ModelBenchmarkEntry:
+    try:
+        records: list[tuple[EvalScenario, IncidentRecord]] = []
+        report = await run_in_process_evals(
+            llm_provider=provider,
+            llm_model=model,
+            repo_root=root,
+            scenarios=scenarios,
+            records_out=records,
+        )
+        return score_model_benchmark(
+            provider=provider,
+            model=model,
+            grades=report.scenarios,
+            records=records,
+            repo_root=root,
+            validate_remediation=validate_remediation,
+        )
+    except Exception as exc:
+        return ModelBenchmarkEntry(
+            provider=provider,
+            model=model,
+            status="FAILED",
+            status_reason=str(exc),
+        )
+
+
+def _skipped_provider_entries(
+    ollama_model: str, provider_specs: list[tuple[str, str, str]]
+) -> list[ModelBenchmarkEntry]:
+    entries = [
+        ModelBenchmarkEntry(
+            provider="ollama",
+            model=ollama_model,
+            status="NOT_RUN",
+            status_reason="Live benchmarks skipped unless --run-live-providers is set.",
+        )
+    ]
+    for prov, mod, env_var in provider_specs:
+        has_key = bool(os.environ.get(env_var, "").strip())
+        reason = (
+            f"{env_var} set; pass --run-live-providers to execute live API benchmark."
+            if has_key
+            else f"NOT RUN: {env_var} is not configured."
+        )
+        entries.append(
+            ModelBenchmarkEntry(provider=prov, model=mod, status="NOT_RUN", status_reason=reason)
+        )
+    return entries
+
+
+async def _eval_optional_provider(
+    *,
+    provider: str,
+    model: str,
+    ready: bool,
+    not_ready_reason: str,
+    root: Path,
+    scenarios: list[EvalScenario],
+    validate_remediation: bool,
+) -> ModelBenchmarkEntry:
+    if not ready:
+        return ModelBenchmarkEntry(
+            provider=provider,
+            model=model,
+            status="NOT_RUN",
+            status_reason=not_ready_reason,
+        )
+    return await _run_provider_benchmark_entry(
+        provider=provider,
+        model=model,
+        root=root,
+        scenarios=scenarios,
+        validate_remediation=validate_remediation,
+    )
+
+
 async def run_multi_model_benchmark(
     *,
     repo_root: Path | None = None,
@@ -190,29 +295,16 @@ async def run_multi_model_benchmark(
     """Run deterministic baseline + real configured providers; mark missing creds NOT_RUN."""
     root = (repo_root or Path(__file__).resolve().parent.parent).resolve()
     target_scenarios = scenarios if scenarios is not None else BENCHMARK_SCENARIOS
-    entries: list[ModelBenchmarkEntry] = []
-
-    # 1. Always run deterministic mock_replay baseline (clearly labeled is_baseline_mock=True)
-    mock_records: list[tuple[EvalScenario, IncidentRecord]] = []
-    mock_report = await run_in_process_evals(
-        llm_provider="mock_replay",
-        llm_model="mock-sentinel-v1",
-        repo_root=root,
-        scenarios=target_scenarios,
-        records_out=mock_records,
-    )
-    entries.append(
-        score_model_benchmark(
+    entries: list[ModelBenchmarkEntry] = [
+        await _run_provider_benchmark_entry(
             provider="mock_replay",
             model="mock-sentinel-v1",
-            grades=mock_report.scenarios,
-            records=mock_records,
-            repo_root=root,
+            root=root,
+            scenarios=target_scenarios,
             validate_remediation=validate_remediation,
         )
-    )
+    ]
 
-    # 2. Evaluate real external/local LLM providers ONLY when enabled + credentials available
     ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
     ollama_model = os.environ.get("OLLAMA_BENCHMARK_MODEL", "qwen2.5:7b")
     provider_specs: list[tuple[str, str, str]] = [
@@ -222,104 +314,37 @@ async def run_multi_model_benchmark(
     ]
 
     if not run_live_providers:
-        entries.append(
-            ModelBenchmarkEntry(
-                provider="ollama",
-                model=ollama_model,
-                status="NOT_RUN",
-                status_reason="Live benchmarks skipped unless --run-live-providers is set.",
+        entries.extend(_skipped_provider_entries(ollama_model, provider_specs))
+        return BenchmarkReport(scenario_count=len(target_scenarios), models=entries)
+
+    ollama_ok, ollama_msg = _ollama_model_ready(ollama_url, ollama_model)
+    specs_with_status: list[tuple[str, str, bool, str]] = [
+        ("ollama", ollama_model, ollama_ok, ollama_msg),
+        *[
+            (
+                prov,
+                mod,
+                bool(os.environ.get(env_var, "").strip()),
+                f"NOT RUN: {env_var} is not configured.",
             )
+            for prov, mod, env_var in provider_specs
+        ],
+    ]
+    live_entries = await asyncio.gather(
+        *(
+            _eval_optional_provider(
+                provider=prov,
+                model=mod,
+                ready=ready,
+                not_ready_reason=reason,
+                root=root,
+                scenarios=target_scenarios,
+                validate_remediation=validate_remediation,
+            )
+            for prov, mod, ready, reason in specs_with_status
         )
-        for prov, mod, env_var in provider_specs:
-            has_key = bool(os.environ.get(env_var, "").strip())
-            reason = (
-                f"{env_var} set; pass --run-live-providers to execute live API benchmark."
-                if has_key
-                else f"NOT RUN: {env_var} is not configured."
-            )
-            entries.append(
-                ModelBenchmarkEntry(
-                    provider=prov, model=mod, status="NOT_RUN", status_reason=reason
-                )
-            )
-    else:
-        ollama_ok, ollama_msg = _ollama_model_ready(ollama_url, ollama_model)
-        if not ollama_ok:
-            entries.append(
-                ModelBenchmarkEntry(
-                    provider="ollama",
-                    model=ollama_model,
-                    status="NOT_RUN",
-                    status_reason=ollama_msg,
-                )
-            )
-        else:
-            try:
-                ol_records: list[tuple[EvalScenario, IncidentRecord]] = []
-                ol_rep = await run_in_process_evals(
-                    llm_provider="ollama",
-                    llm_model=ollama_model,
-                    repo_root=root,
-                    scenarios=target_scenarios,
-                    records_out=ol_records,
-                )
-                entries.append(
-                    score_model_benchmark(
-                        provider="ollama",
-                        model=ollama_model,
-                        grades=ol_rep.scenarios,
-                        records=ol_records,
-                        repo_root=root,
-                        validate_remediation=validate_remediation,
-                    )
-                )
-            except Exception as exc:
-                entries.append(
-                    ModelBenchmarkEntry(
-                        provider="ollama",
-                        model=ollama_model,
-                        status="FAILED",
-                        status_reason=str(exc),
-                    )
-                )
-
-        for prov, mod, env_var in provider_specs:
-            if not os.environ.get(env_var, "").strip():
-                entries.append(
-                    ModelBenchmarkEntry(
-                        provider=prov,
-                        model=mod,
-                        status="NOT_RUN",
-                        status_reason=f"NOT RUN: {env_var} is not configured.",
-                    )
-                )
-                continue
-            try:
-                p_records: list[tuple[EvalScenario, IncidentRecord]] = []
-                p_rep = await run_in_process_evals(
-                    llm_provider=prov,
-                    llm_model=mod,
-                    repo_root=root,
-                    scenarios=target_scenarios,
-                    records_out=p_records,
-                )
-                entries.append(
-                    score_model_benchmark(
-                        provider=prov,
-                        model=mod,
-                        grades=p_rep.scenarios,
-                        records=p_records,
-                        repo_root=root,
-                        validate_remediation=validate_remediation,
-                    )
-                )
-            except Exception as exc:
-                entries.append(
-                    ModelBenchmarkEntry(
-                        provider=prov, model=mod, status="FAILED", status_reason=str(exc)
-                    )
-                )
-
+    )
+    entries.extend(live_entries)
     return BenchmarkReport(scenario_count=len(target_scenarios), models=entries)
 
 

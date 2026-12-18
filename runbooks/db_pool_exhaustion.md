@@ -12,7 +12,7 @@
 2. Search Jaeger error traces via `mcp-otel`:
    - `search_traces(service="order-service", only_errors=True)`
    - Inspect `get_trace_details(trace_id)` to confirm `sqlalchemy.exc.TimeoutError`.
-3. Inspect database session handling in `services/order_service/db.py` and `services/order_service/routes.py` using `mcp-repo`:
+3. Inspect database session handling in `services/order_service/db.py` and `services/order_service/main.py` using `mcp-repo`:
    - Verify whether sessions/connections are leaked without `close()` / context manager (`with SessionLocal() as session:`).
 
 ## Remediation

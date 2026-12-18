@@ -41,6 +41,38 @@ def validate_github_repo_url(raw_url: str) -> str:
     return f"https://github.com/{owner}/{repo}.git"
 
 
+def _resolve_local_repo_dir(repo_path: str) -> tuple[Path, Path | None]:
+    cleaned = repo_path.strip()
+    if "\x00" in cleaned or _SHELL_META_RE.search(cleaned):
+        raise ValueError(f"Unsafe characters in repo_path: {repo_path!r}")
+    resolved = Path(cleaned).expanduser().resolve()
+    if not resolved.exists() or not resolved.is_dir():
+        raise ValueError(f"Target repo_path does not exist or is not a directory: {cleaned!r}")
+    return resolved, None
+
+
+def _shallow_clone_repo(repo_url: str, timeout_seconds: float) -> tuple[Path, Path | None]:
+    git_url = validate_github_repo_url(repo_url)
+    temp_parent = Path(tempfile.mkdtemp(prefix="sentinel-repo-"))
+    clone_dir = temp_parent / "repo"
+    try:
+        proc = subprocess.run(
+            ["git", "clone", "--depth", "1", git_url, str(clone_dir)],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except Exception:
+        shutil.rmtree(temp_parent, ignore_errors=True)
+        raise
+    if proc.returncode != 0 or not clone_dir.exists():
+        shutil.rmtree(temp_parent, ignore_errors=True)
+        detail = (proc.stderr or proc.stdout).strip() or "git clone failed"
+        raise ValueError(f"Failed cloning repository '{git_url}': {detail}")
+    return clone_dir, temp_parent
+
+
 def resolve_target_repo_path(
     default_root: Path,
     *,
@@ -50,35 +82,9 @@ def resolve_target_repo_path(
 ) -> tuple[Path, Path | None]:
     """Resolve a validated local repo path or shallow-clone a GitHub repository safely."""
     if repo_path and repo_path.strip():
-        cleaned = repo_path.strip()
-        if "\x00" in cleaned or _SHELL_META_RE.search(cleaned):
-            raise ValueError(f"Unsafe characters in repo_path: {repo_path!r}")
-        resolved = Path(cleaned).expanduser().resolve()
-        if not resolved.exists() or not resolved.is_dir():
-            raise ValueError(f"Target repo_path does not exist or is not a directory: {cleaned!r}")
-        return resolved, None
-
+        return _resolve_local_repo_dir(repo_path)
     if repo_url and repo_url.strip():
-        git_url = validate_github_repo_url(repo_url)
-        temp_parent = Path(tempfile.mkdtemp(prefix="sentinel-repo-"))
-        clone_dir = temp_parent / "repo"
-        try:
-            proc = subprocess.run(
-                ["git", "clone", "--depth", "1", git_url, str(clone_dir)],
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                check=False,
-            )
-        except Exception:
-            shutil.rmtree(temp_parent, ignore_errors=True)
-            raise
-        if proc.returncode != 0 or not clone_dir.exists():
-            shutil.rmtree(temp_parent, ignore_errors=True)
-            detail = (proc.stderr or proc.stdout).strip() or "git clone failed"
-            raise ValueError(f"Failed cloning repository '{git_url}': {detail}")
-        return clone_dir, temp_parent
-
+        return _shallow_clone_repo(repo_url, timeout_seconds)
     return default_root.resolve(), None
 
 
@@ -282,83 +288,92 @@ class IsolatedWorktree:
         target.write_text(content, encoding="utf-8", newline="\n")
         return target
 
-    def unified_diff(self) -> str:
-        if self._mode in ("worktree", "clone"):
-            for rel_path in self._original_contents:
-                subprocess.run(
-                    ["git", "-C", str(self._worktree_dir), "add", "-N", rel_path],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-            proc = subprocess.run(
-                ["git", "-C", str(self._worktree_dir), "diff", "HEAD"],
+    def _git_diff_tracked(self) -> str | None:
+        if self._original_contents:
+            subprocess.run(
+                ["git", "-C", str(self._worktree_dir), "add", "-N", "--", *self._original_contents],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=10,
                 check=False,
             )
-            if proc.returncode == 0 and proc.stdout.strip():
-                return proc.stdout
+        proc = subprocess.run(
+            ["git", "-C", str(self._worktree_dir), "diff", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout
+        return None
 
-        chunks: list[str] = []
-        for rel_path, old_text in self._original_contents.items():
-            new_text = (self._worktree_dir / rel_path).read_text(encoding="utf-8")
-            old_lines = (old_text or "").splitlines(keepends=True)
-            new_lines = new_text.splitlines(keepends=True)
-            diff_lines = difflib.unified_diff(
-                old_lines,
-                new_lines,
-                fromfile=f"a/{rel_path}" if old_text is not None else "/dev/null",
-                tofile=f"b/{rel_path}",
+    def unified_diff(self) -> str:
+        if self._mode in ("worktree", "clone"):
+            git_diff = self._git_diff_tracked()
+            if git_diff is not None:
+                return git_diff
+
+        chunks = [
+            "".join(
+                difflib.unified_diff(
+                    (old_text or "").splitlines(keepends=True),
+                    (self._worktree_dir / rel_path)
+                    .read_text(encoding="utf-8")
+                    .splitlines(keepends=True),
+                    fromfile=f"a/{rel_path}" if old_text is not None else "/dev/null",
+                    tofile=f"b/{rel_path}",
+                )
             )
-            chunks.append("".join(diff_lines))
+            for rel_path, old_text in self._original_contents.items()
+        ]
         return "\n".join(c for c in chunks if c)
+
+    @staticmethod
+    def _validate_yaml_text(rel: str, text: str) -> list[str]:
+        try:
+            docs: list[Any] = list(yaml.safe_load_all(text))
+        except yaml.YAMLError as exc:
+            return [f"YAML parse error in {rel}: {exc}"]
+        if not docs or all(d is None for d in docs):
+            return [f"Empty YAML document: {rel}"]
+        if rel == "docker-compose.yml":
+            top = docs[0]
+            if not isinstance(top, dict) or "services" not in top:
+                return ["docker-compose.yml missing top-level 'services' key."]
+            return []
+        if not rel.startswith("deploy/k8s/"):
+            return []
+        required = {"apiVersion", "kind", "metadata"}
+        return [
+            f"Kubernetes manifest {rel} doc #{idx + 1} missing required keys."
+            for idx, doc in enumerate(docs)
+            if doc is not None and (not isinstance(doc, dict) or not required.issubset(doc.keys()))
+        ]
+
+    @staticmethod
+    def _validate_single_file_syntax(worktree_dir: Path, rel: str) -> list[str]:
+        path = validate_safe_patch_path(worktree_dir, rel)
+        if not path.exists():
+            return [f"Missing target file: {rel}"]
+        text = path.read_text(encoding="utf-8")
+        if rel.endswith(".py"):
+            try:
+                ast.parse(text, filename=rel)
+            except SyntaxError as exc:
+                return [f"Python syntax error in {rel}:{exc.lineno}: {exc.msg}"]
+            return []
+        if rel.endswith((".yml", ".yaml")):
+            return IsolatedWorktree._validate_yaml_text(rel, text)
+        if rel.endswith(ALLOWED_TYPESCRIPT_EXTENSIONS) and ("\x00" in text or not text.strip()):
+            return [f"Invalid or empty TypeScript/JS file: {rel}"]
+        return []
 
     def validate_syntax(self, relative_paths: list[str]) -> list[str]:
         """Validate Python AST, YAML configs, Kubernetes manifests, and Docker Compose files."""
         errors: list[str] = []
         for rel in relative_paths:
-            path = validate_safe_patch_path(self._worktree_dir, rel)
-            if not path.exists():
-                errors.append(f"Missing target file: {rel}")
-                continue
-            text = path.read_text(encoding="utf-8")
-            if rel.endswith(".py"):
-                try:
-                    ast.parse(text, filename=rel)
-                except SyntaxError as exc:
-                    errors.append(f"Python syntax error in {rel}:{exc.lineno}: {exc.msg}")
-            elif rel.endswith((".yml", ".yaml")):
-                try:
-                    docs: list[Any] = list(yaml.safe_load_all(text))
-                except yaml.YAMLError as exc:
-                    errors.append(f"YAML parse error in {rel}: {exc}")
-                    continue
-                if not docs or all(d is None for d in docs):
-                    errors.append(f"Empty YAML document: {rel}")
-                    continue
-                if rel == "docker-compose.yml":
-                    top = docs[0]
-                    if not isinstance(top, dict) or "services" not in top:
-                        errors.append("docker-compose.yml missing top-level 'services' key.")
-                elif rel.startswith("deploy/k8s/"):
-                    for idx, doc in enumerate(docs):
-                        if doc is None:
-                            continue
-                        if not isinstance(doc, dict) or not {
-                            "apiVersion",
-                            "kind",
-                            "metadata",
-                        }.issubset(doc.keys()):
-                            errors.append(
-                                f"Kubernetes manifest {rel} doc #{idx + 1} missing required keys."
-                            )
-            elif rel.endswith(ALLOWED_TYPESCRIPT_EXTENSIONS) and (
-                "\x00" in text or not text.strip()
-            ):
-                errors.append(f"Invalid or empty TypeScript/JS file: {rel}")
+            errors.extend(self._validate_single_file_syntax(self._worktree_dir, rel))
         return errors
 
     def _attach_node_modules(self) -> Path | None:
@@ -395,89 +410,24 @@ class IsolatedWorktree:
         else:
             link_path.unlink(missing_ok=True)
 
-    def run_typescript_checks(
+    def _run_npm_check_sequence(
         self,
-        commands: list[str] | None = None,
-        checked_files: list[str] | None = None,
-        timeout_seconds: float = 120.0,
+        npm_exe: str,
+        command_specs: list[tuple[str, tuple[str, ...]]],
+        timeout_seconds: float,
     ) -> WorktreeValidationResult:
-        """Execute strictly allowlisted npm checks inside the isolated worktree."""
-        command_specs = validate_typescript_commands(commands)
-        to_check = list(dict.fromkeys(checked_files or []))
-        syntax_errors = self.validate_syntax(to_check)
-        if syntax_errors:
-            return WorktreeValidationResult(
-                passed=False,
-                summary="TypeScript syntax/file check failed inside isolated worktree.",
-                syntax_errors=syntax_errors,
-                test_returncode=None,
-                test_output="\n".join(syntax_errors),
-            )
-
-        if not (self._worktree_dir / "package.json").exists():
-            return WorktreeValidationResult(
-                passed=False,
-                summary="package.json not found in isolated worktree.",
-                test_returncode=2,
-                test_output="Missing package.json for TypeScript validation.",
-            )
-
-        npm_exe = shutil.which("npm")
-        if not npm_exe:
-            return WorktreeValidationResult(
-                passed=False,
-                summary="npm executable not found on PATH.",
-                test_returncode=127,
-                test_output="npm executable unavailable for TypeScript checks.",
-            )
-
-        env = os.environ.copy()
-        env["CI"] = "1"
-        env["NO_COLOR"] = "1"
-        env["FORCE_COLOR"] = "0"
-
+        env = {**os.environ, "CI": "1", "NO_COLOR": "1", "FORCE_COLOR": "0"}
         outputs: list[str] = []
         linked_nm = self._attach_node_modules()
         try:
             for cmd_label, argv in command_specs:
-                exec_argv = [npm_exe, *argv[1:]]
-                try:
-                    proc = subprocess.run(
-                        exec_argv,
-                        cwd=str(self._worktree_dir),
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout_seconds,
-                        shell=False,
-                        check=False,
-                    )
-                except subprocess.TimeoutExpired:
-                    return WorktreeValidationResult(
-                        passed=False,
-                        summary=(
-                            f"Worktree command '{cmd_label}' timed out after {timeout_seconds}s."
-                        ),
-                        test_returncode=124,
-                        test_output="\n".join(outputs + [f"{cmd_label} timed out."])[-4000:],
-                    )
-
-                combined = "\n".join(
-                    p for p in (proc.stdout.strip(), proc.stderr.strip()) if p
-                ).strip()
-                outputs.append(f"$ {cmd_label} (exit={proc.returncode})\n{combined}")
-                if proc.returncode != 0:
-                    return WorktreeValidationResult(
-                        passed=False,
-                        summary=(
-                            f"Worktree command '{cmd_label}' failed with exit {proc.returncode}."
-                        ),
-                        test_returncode=proc.returncode,
-                        test_output="\n\n".join(outputs)[-4000:],
-                    )
+                failure = self._run_single_npm_command(
+                    npm_exe, cmd_label, argv, env, timeout_seconds, outputs
+                )
+                if failure is not None:
+                    return failure
         finally:
             self._detach_node_modules(linked_nm)
-
         return WorktreeValidationResult(
             passed=True,
             summary=(
@@ -487,6 +437,78 @@ class IsolatedWorktree:
             test_returncode=0,
             test_output="\n\n".join(outputs)[-4000:],
         )
+
+    def _run_single_npm_command(
+        self,
+        npm_exe: str,
+        cmd_label: str,
+        argv: tuple[str, ...],
+        env: dict[str, str],
+        timeout_seconds: float,
+        outputs: list[str],
+    ) -> WorktreeValidationResult | None:
+        try:
+            proc = subprocess.run(
+                [npm_exe, *argv[1:]],
+                cwd=str(self._worktree_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                shell=False,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return WorktreeValidationResult(
+                passed=False,
+                summary=f"Worktree command '{cmd_label}' timed out after {timeout_seconds}s.",
+                test_returncode=124,
+                test_output="\n".join([*outputs, f"{cmd_label} timed out."])[-4000:],
+            )
+        combined = "\n".join(p for p in (proc.stdout.strip(), proc.stderr.strip()) if p).strip()
+        outputs.append(f"$ {cmd_label} (exit={proc.returncode})\n{combined}")
+        if proc.returncode == 0:
+            return None
+        return WorktreeValidationResult(
+            passed=False,
+            summary=f"Worktree command '{cmd_label}' failed with exit {proc.returncode}.",
+            test_returncode=proc.returncode,
+            test_output="\n\n".join(outputs)[-4000:],
+        )
+
+    def run_typescript_checks(
+        self,
+        commands: list[str] | None = None,
+        checked_files: list[str] | None = None,
+        timeout_seconds: float = 120.0,
+    ) -> WorktreeValidationResult:
+        """Execute strictly allowlisted npm checks inside the isolated worktree."""
+        command_specs = validate_typescript_commands(commands)
+        syntax_errors = self.validate_syntax(list(dict.fromkeys(checked_files or [])))
+        if syntax_errors:
+            return WorktreeValidationResult(
+                passed=False,
+                summary="TypeScript syntax/file check failed inside isolated worktree.",
+                syntax_errors=syntax_errors,
+                test_returncode=None,
+                test_output="\n".join(syntax_errors),
+            )
+        if not (self._worktree_dir / "package.json").exists():
+            return WorktreeValidationResult(
+                passed=False,
+                summary="package.json not found in isolated worktree.",
+                test_returncode=2,
+                test_output="Missing package.json for TypeScript validation.",
+            )
+        npm_exe = shutil.which("npm")
+        if not npm_exe:
+            return WorktreeValidationResult(
+                passed=False,
+                summary="npm executable not found on PATH.",
+                test_returncode=127,
+                test_output="npm executable unavailable for TypeScript checks.",
+            )
+        return self._run_npm_check_sequence(npm_exe, command_specs, timeout_seconds)
 
     def run_tests(
         self,

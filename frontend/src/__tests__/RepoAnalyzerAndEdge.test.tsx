@@ -270,4 +270,56 @@ describe("Edge Repo Inspector, Analyzer & 4-Stage Product Flow", () => {
     await user.click(screen.getByRole("button", { name: /Sign out/i }));
     expect(await screen.findByText(/Sign in to Sentinel/i)).toBeInTheDocument();
   });
+
+  it("handles edge inspect error branches: 405 method, invalid POST JSON, 400 path traversal, and 429 rate limit", async () => {
+    const putRes = await handleRepoInspectRequest(
+      new Request("https://sentinel.pages.dev/api/repo/inspect", { method: "PUT" }),
+      {},
+    );
+    expect(putRes.status).toBe(405);
+
+    const optRes = await handleRepoInspectRequest(
+      new Request("https://sentinel.pages.dev/api/repo/inspect", { method: "OPTIONS" }),
+      {},
+    );
+    expect(optRes.status).toBe(204);
+
+    const badJsonRes = await handleRepoInspectRequest(
+      new Request("https://sentinel.pages.dev/api/repo/inspect", {
+        method: "POST",
+        body: "{bad json",
+      }),
+      {},
+    );
+    expect(badJsonRes.status).toBe(400);
+
+    const travRes = await handleRepoInspectRequest(
+      new Request("https://sentinel.pages.dev/api/repo/inspect?repo=owner/repo&file=../../etc/passwd", {
+        method: "GET",
+      }),
+      {},
+    );
+    expect(travRes.status).toBe(400);
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () =>
+      new Response(JSON.stringify({ message: "API rate limit exceeded" }), {
+        status: 403,
+        headers: {
+          "Content-Type": "application/json",
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": "1800000000",
+        },
+      }),
+    ) as typeof fetch;
+    try {
+      const rateRes = await handleRepoInspectRequest(
+        new Request("https://sentinel.pages.dev/api/repo/inspect?repo=owner/repo", { method: "GET" }),
+        {},
+      );
+      expect(rateRes.status).toBe(429);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

@@ -48,6 +48,15 @@ def sign_operator_session_cookie(*, actor: str, cfg: Settings, now_epoch: int | 
     return f"{payload_b64}.{sig}"
 
 
+def _decode_signed_cookie_payload(payload_b64: str) -> dict[str, Any] | None:
+    try:
+        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        return decoded if isinstance(decoded, dict) else None
+    except Exception:
+        return None
+
+
 def verify_operator_session_cookie(
     cookie_val: str | None,
     *,
@@ -58,29 +67,21 @@ def verify_operator_session_cookie(
     key = _effective_session_key(cfg)
     if not key or not cookie_val or "." not in cookie_val:
         return None
-    parts = cookie_val.strip().split(".", 1)
-    if len(parts) != 2:
-        return None
-    payload_b64, sig = parts
+    payload_b64, sig = cookie_val.strip().split(".", 1)
     expected_sig = hmac.new(
         key.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256
     ).hexdigest()
     if not hmac.compare_digest(expected_sig, sig):
         return None
-
+    decoded = _decode_signed_cookie_payload(payload_b64)
+    if decoded is None:
+        return None
     try:
-        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
-        decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-        if not isinstance(decoded, dict):
-            return None
         exp = int(decoded.get("exp", 0))
-    except Exception:
+    except (TypeError, ValueError):
         return None
-
     now_ts = int(time.time()) if now_epoch is None else now_epoch
-    if exp <= now_ts:
-        return None
-    return decoded
+    return decoded if exp > now_ts else None
 
 
 def resolve_operator_identity(request: Request, cfg: Settings) -> tuple[bool, str]:
@@ -162,6 +163,17 @@ _BLOCKED_METADATA_HOSTS = {
 }
 
 
+def _validate_target_ip(host: str, allow_internal_vpc: bool) -> None:
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if ip_obj.is_link_local or ip_obj.is_multicast:
+        raise PermissionError(f"Blocked unsafe link-local/multicast target IP: {host}")
+    if ip_obj.is_private and not allow_internal_vpc:
+        raise PermissionError(f"Blocked private IP SSRF target: {host}")
+
+
 def validate_outbound_url(url: str, *, allow_internal_vpc: bool = True) -> str:
     """Reject non-HTTP(S) schemes and cloud metadata/SSRF targets."""
     cleaned = url.strip()
@@ -175,15 +187,7 @@ def validate_outbound_url(url: str, *, allow_internal_vpc: bool = True) -> str:
         raise ValueError("Outbound URL missing hostname.")
     if host in _BLOCKED_METADATA_HOSTS:
         raise PermissionError(f"Blocked metadata service target host: {host}")
-
-    try:
-        ip_obj = ipaddress.ip_address(host)
-        if ip_obj.is_link_local or ip_obj.is_multicast:
-            raise PermissionError(f"Blocked unsafe link-local/multicast target IP: {host}")
-        if ip_obj.is_private and not allow_internal_vpc:
-            raise PermissionError(f"Blocked private IP SSRF target: {host}")
-    except ValueError:
-        pass
+    _validate_target_ip(host, allow_internal_vpc)
     return cleaned
 
 
@@ -235,6 +239,13 @@ class SlidingWindowRateLimiter:
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
 
+    def _prune_stale_keys(self, cutoff: float) -> None:
+        if len(self._hits) <= 10_000:
+            return
+        stale = [k for k, v in self._hits.items() if not v or v[-1] <= cutoff]
+        for k in stale[:5000]:
+            del self._hits[k]
+
     def allow(self, key: str, now: float | None = None) -> tuple[bool, int]:
         ts = time.monotonic() if now is None else now
         cutoff = ts - self._window
@@ -246,11 +257,7 @@ class SlidingWindowRateLimiter:
                 retry_after = max(1, int(q[0] + self._window - ts) + 1)
                 return False, retry_after
             q.append(ts)
-            if len(self._hits) > 10_000:
-                # Bound memory if scanned across many ephemeral IPs
-                stale = [k for k, v in self._hits.items() if not v or v[-1] <= cutoff]
-                for k in stale[:5000]:
-                    del self._hits[k]
+            self._prune_stale_keys(cutoff)
             return True, 0
 
 

@@ -216,8 +216,9 @@ async def test_alertmanager_webhook_incidents_and_sse_stream(
                 report_props = set(
                     schema["components"]["schemas"]["IncidentReport"]["properties"].keys()
                 )
-                ts_types = (repo_root / "frontend" / "src" / "types" / "api.ts").read_text(
-                    encoding="utf-8"
+                ts_types = "\n".join(
+                    path.read_text(encoding="utf-8")
+                    for path in sorted((repo_root / "frontend" / "src" / "types").glob("*.ts"))
                 )
                 for field_name in report_props:
                     assert field_name in ts_types, (

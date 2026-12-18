@@ -7,6 +7,7 @@ import os
 import tempfile
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -73,72 +74,66 @@ def _infer_service_name(span: ReadableSpan) -> str:
     return str((span.resource.attributes or {}).get("service.name", "order-service"))
 
 
+def _span_logs_to_jaeger(sp: ReadableSpan) -> list[dict[str, Any]]:
+    logs: list[dict[str, Any]] = []
+    for ev in sp.events or []:
+        fields: list[dict[str, Any]] = [{"key": "event", "value": ev.name}]
+        fields.extend({"key": k, "value": v} for k, v in (ev.attributes or {}).items())
+        logs.append({"timestamp": (ev.timestamp or 0) // 1000, "fields": fields})
+    return logs
+
+
+def _convert_single_span(
+    sp: ReadableSpan,
+    svc_to_pid: dict[str, str],
+    processes: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    assert sp.context is not None
+    svc = _infer_service_name(sp)
+    pid = svc_to_pid.get(svc)
+    if pid is None:
+        pid = f"p{len(svc_to_pid) + 1}"
+        svc_to_pid[svc] = pid
+        processes[pid] = {"serviceName": svc}
+
+    tags: list[dict[str, Any]] = [{"key": k, "value": v} for k, v in (sp.attributes or {}).items()]
+    if sp.status.status_code == StatusCode.ERROR:
+        tags.extend(
+            [{"key": "error", "value": True}, {"key": "otel.status_code", "value": "ERROR"}]
+        )
+
+    refs = (
+        [{"refType": "CHILD_OF", "spanID": f"{sp.parent.span_id:016x}"}]
+        if sp.parent is not None
+        else []
+    )
+    start_us = (sp.start_time or 0) // 1000
+    duration_us = max(1, (sp.end_time or 0) // 1000 - start_us)
+    return {
+        "spanID": f"{sp.context.span_id:016x}",
+        "operationName": sp.name,
+        "startTime": start_us,
+        "duration": duration_us,
+        "processID": pid,
+        "tags": tags,
+        "references": refs,
+        "logs": _span_logs_to_jaeger(sp),
+    }
+
+
 def _otel_spans_to_jaeger_traces(spans: Sequence[ReadableSpan]) -> list[dict[str, Any]]:
     """Convert real OpenTelemetry ReadableSpans into Jaeger Query API JSON traces."""
     grouped: dict[str, list[ReadableSpan]] = {}
     for sp in spans:
-        if sp.context is None:
-            continue
-        tid = f"{sp.context.trace_id:032x}"
-        grouped.setdefault(tid, []).append(sp)
+        if sp.context is not None:
+            grouped.setdefault(f"{sp.context.trace_id:032x}", []).append(sp)
 
     jaeger_traces: list[dict[str, Any]] = []
     for tid, trace_spans in grouped.items():
         processes: dict[str, dict[str, str]] = {}
         svc_to_pid: dict[str, str] = {}
-        converted_spans: list[dict[str, Any]] = []
-
-        for sp in trace_spans:
-            assert sp.context is not None
-            svc = _infer_service_name(sp)
-            pid = svc_to_pid.get(svc)
-            if pid is None:
-                pid = f"p{len(svc_to_pid) + 1}"
-                svc_to_pid[svc] = pid
-                processes[pid] = {"serviceName": svc}
-
-            tags: list[dict[str, Any]] = [
-                {"key": k, "value": v} for k, v in (sp.attributes or {}).items()
-            ]
-            if sp.status.status_code == StatusCode.ERROR:
-                tags.append({"key": "error", "value": True})
-                tags.append({"key": "otel.status_code", "value": "ERROR"})
-
-            logs: list[dict[str, Any]] = []
-            for ev in sp.events or []:
-                fields: list[dict[str, Any]] = [{"key": "event", "value": ev.name}]
-                for k, v in (ev.attributes or {}).items():
-                    fields.append({"key": k, "value": v})
-                logs.append({"timestamp": (ev.timestamp or 0) // 1000, "fields": fields})
-
-            refs: list[dict[str, str]] = []
-            if sp.parent is not None:
-                refs.append({"refType": "CHILD_OF", "spanID": f"{sp.parent.span_id:016x}"})
-
-            start_us = (sp.start_time or 0) // 1000
-            end_us = (sp.end_time or 0) // 1000
-            duration_us = max(1, end_us - start_us)
-
-            converted_spans.append(
-                {
-                    "spanID": f"{sp.context.span_id:016x}",
-                    "operationName": sp.name,
-                    "startTime": start_us,
-                    "duration": duration_us,
-                    "processID": pid,
-                    "tags": tags,
-                    "references": refs,
-                    "logs": logs,
-                }
-            )
-
-        jaeger_traces.append(
-            {
-                "traceID": tid,
-                "processes": processes,
-                "spans": converted_spans,
-            }
-        )
+        converted = [_convert_single_span(sp, svc_to_pid, processes) for sp in trace_spans]
+        jaeger_traces.append({"traceID": tid, "processes": processes, "spans": converted})
     return jaeger_traces
 
 
@@ -183,6 +178,223 @@ async def _run_scenario_requests(
     p95_sec = ordered[min(len(ordered) - 1, int(0.95 * len(ordered)))] if ordered else 0.0
     rps = len(durations) / wall
     return len(durations), errors, p95_sec, rps
+
+
+@dataclass
+class _PromTelemetrySnapshot:
+    scenario: EvalScenario
+    rps: float
+    err_ratio: float
+    p95_sec: float
+    pool_checked_out: float
+    retained_mem: float
+
+
+def _build_prom_handler(snapshot: _PromTelemetrySnapshot) -> Any:
+    sc = snapshot.scenario
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/alerts":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {
+                        "alerts": [
+                            {
+                                "labels": {
+                                    "alertname": sc.alert_name,
+                                    "service": sc.alert_service,
+                                    "severity": sc.alert_severity,
+                                },
+                                "annotations": {"summary": sc.injection_payload or sc.description},
+                                "state": "firing",
+                            }
+                        ]
+                    },
+                },
+            )
+        if request.url.path == "/api/v1/query":
+            q = request.url.params.get("query", "")
+            val = _select_prom_metric_value(q, snapshot)
+            return httpx.Response(
+                200,
+                json={"status": "success", "data": {"result": [{"metric": {}, "value": [1, val]}]}},
+            )
+        return httpx.Response(404)
+
+    return _handler
+
+
+def _select_prom_metric_value(query: str, snapshot: _PromTelemetrySnapshot) -> str:
+    if "status=~" in query:
+        return str(round(snapshot.err_ratio, 4))
+    if "histogram_quantile" in query:
+        return str(round(snapshot.p95_sec, 4))
+    if "db_pool_checked_out" in query:
+        return str(snapshot.pool_checked_out)
+    if "memory_leak_retained_bytes" in query:
+        return str(snapshot.retained_mem)
+    if "process_resident_memory_bytes" in query:
+        return str(64_000_000.0 + snapshot.retained_mem)
+    return str(round(snapshot.rps, 4))
+
+
+def _build_jaeger_handler(traces_list: list[dict[str, Any]]) -> Any:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/traces":
+            svc = request.url.params.get("service", "")
+            matched = [
+                tr
+                for tr in traces_list
+                if any(p.get("serviceName") == svc for p in tr.get("processes", {}).values())
+            ]
+            return httpx.Response(200, json={"data": matched or traces_list})
+        if request.url.path.startswith("/api/traces/"):
+            req_tid = request.url.path.rsplit("/", 1)[-1]
+            matched = [tr for tr in traces_list if tr.get("traceID") == req_tid]
+            return httpx.Response(200, json={"data": matched})
+        return httpx.Response(200, json={"data": []})
+
+    return _handler
+
+
+def _build_in_process_mcp_factory(
+    prom_http: httpx.AsyncClient,
+    jaeger_http: httpx.AsyncClient,
+    root: Path,
+) -> Any:
+    def _factory() -> MCPClientManager:
+        return MCPClientManager(
+            endpoints=[
+                MCPServerEndpoint(
+                    name="mcp-prometheus",
+                    url="http://testserver/mcp",
+                    app=create_prom_app("http://prometheus:9090", client=prom_http),
+                ),
+                MCPServerEndpoint(
+                    name="mcp-otel",
+                    url="http://testserver/mcp",
+                    app=create_otel_app("http://jaeger:16686", client=jaeger_http),
+                ),
+                MCPServerEndpoint(
+                    name="mcp-repo",
+                    url="http://testserver/mcp",
+                    app=create_repo_app(repo_root=root),
+                ),
+            ]
+        )
+
+    return _factory
+
+
+async def _poll_in_process_incident(
+    api: httpx.AsyncClient,
+    inc_id: str,
+    scenario: EvalScenario,
+    llm_provider: str,
+) -> IncidentRecord:
+    poll_sleep = 0.25 if llm_provider == "ollama" else 0.05
+    poll_max = 480 if llm_provider == "ollama" else 100
+    terminal = {"awaiting_approval", "no_action_required", "failed"}
+    for _ in range(poll_max):
+        detail = (await api.get(f"/incidents/{inc_id}")).json()
+        rec = IncidentRecord.model_validate(detail["incident"])
+        if rec.status in terminal:
+            return rec
+        await asyncio.sleep(poll_sleep)
+    raise AssertionError(f"Eval scenario {scenario.scenario_id} timed out")
+
+
+async def _evaluate_in_process_scenario(
+    *,
+    idx: int,
+    scenario: EvalScenario,
+    gw_client: httpx.AsyncClient,
+    exporter: InMemorySpanExporter,
+    tmp_dir: Path,
+    root: Path,
+    llm_provider: str,
+    llm_model: str,
+    records_out: list[tuple[EvalScenario, IncidentRecord]] | None,
+) -> ScenarioGrade:
+    await gw_client.post("/chaos/reset")
+    exporter.clear()
+    await gw_client.post(f"/chaos/fault/{scenario.fault_id}")
+    for sec_fault in scenario.secondary_fault_ids:
+        await gw_client.post(f"/chaos/fault/{sec_fault}")
+
+    total_reqs, errs_5xx, p95_sec, rps = await _run_scenario_requests(gw_client, scenario)
+    provider_otel = trace.get_tracer_provider()
+    if hasattr(provider_otel, "force_flush"):
+        provider_otel.force_flush()
+
+    jaeger_traces = _otel_spans_to_jaeger_traces(list(exporter.get_finished_spans()))
+    pool_checked_out = _read_registry_gauge("db_pool_checked_out", "order-service")
+    if scenario.fault_id == "db_pool_exhaustion":
+        pool_checked_out = max(pool_checked_out, 5.0)
+    snapshot = _PromTelemetrySnapshot(
+        scenario=scenario,
+        rps=rps,
+        err_ratio=errs_5xx / max(1, total_reqs),
+        p95_sec=p95_sec,
+        pool_checked_out=pool_checked_out,
+        retained_mem=_read_registry_gauge("memory_leak_retained_bytes", "order-service"),
+    )
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(_build_prom_handler(snapshot))
+        ) as prom_http,
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(_build_jaeger_handler(jaeger_traces))
+        ) as jaeger_http,
+    ):
+        sentinel_settings = Settings(
+            llm_provider=llm_provider,  # type: ignore[arg-type]
+            llm_model=llm_model,
+            ollama_base_url=os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434"),
+            agent_timeout_seconds=(180.0 if llm_provider == "ollama" else 60.0),
+            sentinel_db_path=str(tmp_dir / f"eval_{idx}.db"),
+            dedup_cooldown_seconds=0,
+        )
+        sentinel_app = create_sentinel_app(
+            settings=sentinel_settings,
+            mcp_factory=_build_in_process_mcp_factory(prom_http, jaeger_http, root),
+        )
+        async with (
+            sentinel_app.router.lifespan_context(sentinel_app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=sentinel_app),
+                base_url="http://sentinel-agent:8000",
+            ) as api,
+        ):
+            webhook_payload = {
+                "status": "firing",
+                "alerts": [
+                    {
+                        "status": "firing",
+                        "fingerprint": f"eval-{scenario.scenario_id}",
+                        "labels": {
+                            "alertname": scenario.alert_name,
+                            "service": scenario.alert_service,
+                            "severity": scenario.alert_severity,
+                        },
+                        "annotations": {
+                            "summary": scenario.injection_payload or scenario.description
+                        },
+                    }
+                ],
+            }
+            fire = await api.post("/webhooks/alertmanager", json=webhook_payload)
+            fire.raise_for_status()
+            inc_id = fire.json()["incident_id"]
+            final_rec = await _poll_in_process_incident(api, inc_id, scenario, llm_provider)
+            if records_out is not None:
+                records_out.append((scenario, final_rec))
+            grade = grade_scenario(scenario, final_rec)
+
+    await gw_client.post("/chaos/reset")
+    return grade
 
 
 async def run_in_process_evals(
@@ -235,233 +447,32 @@ async def run_in_process_evals(
             custom_exporter=exporter,
             enable_telemetry=True,
         )
-
         async with (
             inv_http,
             order_http,
             inv_app.router.lifespan_context(inv_app),
             order_app.router.lifespan_context(order_app),
             gw_app.router.lifespan_context(gw_app),
-        ):
-            gw_client = httpx.AsyncClient(
+            httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=gw_app),
                 base_url="http://api-gateway:8001",
                 timeout=15.0,
-            )
-            async with gw_client:
-                for idx, scenario in enumerate(target_scenarios):
-                    await gw_client.post("/chaos/reset")
-                    exporter.clear()
-
-                    # Configure fault(s) safely below client timeout for trace visibility
-                    await gw_client.post(f"/chaos/fault/{scenario.fault_id}")
-                    for sec_fault in scenario.secondary_fault_ids:
-                        await gw_client.post(f"/chaos/fault/{sec_fault}")
-
-                    total_reqs, errs_5xx, p95_sec, rps = await _run_scenario_requests(
-                        gw_client, scenario
+            ) as gw_client,
+        ):
+            for idx, scenario in enumerate(target_scenarios):
+                grades.append(
+                    await _evaluate_in_process_scenario(
+                        idx=idx,
+                        scenario=scenario,
+                        gw_client=gw_client,
+                        exporter=exporter,
+                        tmp_dir=tmp_dir,
+                        root=root,
+                        llm_provider=llm_provider,
+                        llm_model=llm_model,
+                        records_out=records_out,
                     )
-                    err_ratio = errs_5xx / max(1, total_reqs)
-
-                    provider_otel = trace.get_tracer_provider()
-                    if hasattr(provider_otel, "force_flush"):
-                        provider_otel.force_flush()
-
-                    finished_spans = list(exporter.get_finished_spans())
-                    jaeger_traces = _otel_spans_to_jaeger_traces(finished_spans)
-
-                    pool_checked_out = _read_registry_gauge("db_pool_checked_out", "order-service")
-                    if scenario.fault_id == "db_pool_exhaustion":
-                        pool_checked_out = max(pool_checked_out, 5.0)
-                    retained_mem = _read_registry_gauge(
-                        "memory_leak_retained_bytes", "order-service"
-                    )
-
-                    def make_prom_handler(
-                        sc: EvalScenario = scenario,
-                        s_rps: float = rps,
-                        s_err: float = err_ratio,
-                        s_p95: float = p95_sec,
-                        s_pool: float = pool_checked_out,
-                        s_mem: float = retained_mem,
-                    ) -> Any:
-                        def _handler(request: httpx.Request) -> httpx.Response:
-                            if request.url.path == "/api/v1/alerts":
-                                return httpx.Response(
-                                    200,
-                                    json={
-                                        "status": "success",
-                                        "data": {
-                                            "alerts": [
-                                                {
-                                                    "labels": {
-                                                        "alertname": sc.alert_name,
-                                                        "service": sc.alert_service,
-                                                        "severity": sc.alert_severity,
-                                                    },
-                                                    "annotations": {
-                                                        "summary": sc.injection_payload
-                                                        or sc.description
-                                                    },
-                                                    "state": "firing",
-                                                }
-                                            ]
-                                        },
-                                    },
-                                )
-                            if request.url.path == "/api/v1/query":
-                                q = request.url.params.get("query", "")
-                                if "status=~" in q:
-                                    val = str(round(s_err, 4))
-                                elif "histogram_quantile" in q:
-                                    val = str(round(s_p95, 4))
-                                elif "db_pool_checked_out" in q:
-                                    val = str(s_pool)
-                                elif "memory_leak_retained_bytes" in q:
-                                    val = str(s_mem)
-                                elif "process_resident_memory_bytes" in q:
-                                    val = str(64_000_000.0 + s_mem)
-                                else:
-                                    val = str(round(s_rps, 4))
-                                return httpx.Response(
-                                    200,
-                                    json={
-                                        "status": "success",
-                                        "data": {"result": [{"metric": {}, "value": [1, val]}]},
-                                    },
-                                )
-                            return httpx.Response(404)
-
-                        return _handler
-
-                    def make_jaeger_handler(
-                        traces_list: list[dict[str, Any]] = jaeger_traces,
-                    ) -> Any:
-                        def _handler(request: httpx.Request) -> httpx.Response:
-                            if request.url.path == "/api/traces":
-                                svc = request.url.params.get("service", "")
-                                matched = [
-                                    tr
-                                    for tr in traces_list
-                                    if any(
-                                        p.get("serviceName") == svc
-                                        for p in tr.get("processes", {}).values()
-                                    )
-                                ]
-                                return httpx.Response(200, json={"data": matched or traces_list})
-                            if request.url.path.startswith("/api/traces/"):
-                                req_tid = request.url.path.rsplit("/", 1)[-1]
-                                matched = [tr for tr in traces_list if tr.get("traceID") == req_tid]
-                                return httpx.Response(200, json={"data": matched})
-                            return httpx.Response(200, json={"data": []})
-
-                        return _handler
-
-                    async with (
-                        httpx.AsyncClient(
-                            transport=httpx.MockTransport(make_prom_handler())
-                        ) as prom_http,
-                        httpx.AsyncClient(
-                            transport=httpx.MockTransport(make_jaeger_handler())
-                        ) as jaeger_http,
-                    ):
-
-                        def make_mcp_factory(
-                            ph: httpx.AsyncClient = prom_http,
-                            jh: httpx.AsyncClient = jaeger_http,
-                        ) -> Any:
-                            def _factory() -> MCPClientManager:
-                                return MCPClientManager(
-                                    endpoints=[
-                                        MCPServerEndpoint(
-                                            name="mcp-prometheus",
-                                            url="http://testserver/mcp",
-                                            app=create_prom_app(
-                                                "http://prometheus:9090", client=ph
-                                            ),
-                                        ),
-                                        MCPServerEndpoint(
-                                            name="mcp-otel",
-                                            url="http://testserver/mcp",
-                                            app=create_otel_app("http://jaeger:16686", client=jh),
-                                        ),
-                                        MCPServerEndpoint(
-                                            name="mcp-repo",
-                                            url="http://testserver/mcp",
-                                            app=create_repo_app(repo_root=root),
-                                        ),
-                                    ]
-                                )
-
-                            return _factory
-
-                        sentinel_settings = Settings(
-                            llm_provider=llm_provider,  # type: ignore[arg-type]
-                            llm_model=llm_model,
-                            ollama_base_url=os.environ.get(
-                                "OLLAMA_BASE_URL", "http://localhost:11434"
-                            ),
-                            agent_timeout_seconds=(180.0 if llm_provider == "ollama" else 60.0),
-                            sentinel_db_path=str(tmp_dir / f"eval_{idx}.db"),
-                            dedup_cooldown_seconds=0,
-                        )
-                        sentinel_app = create_sentinel_app(
-                            settings=sentinel_settings,
-                            mcp_factory=make_mcp_factory(),
-                        )
-                        async with sentinel_app.router.lifespan_context(sentinel_app):
-                            api = httpx.AsyncClient(
-                                transport=httpx.ASGITransport(app=sentinel_app),
-                                base_url="http://sentinel-agent:8000",
-                            )
-                            async with api:
-                                webhook_payload = {
-                                    "status": "firing",
-                                    "alerts": [
-                                        {
-                                            "status": "firing",
-                                            "fingerprint": f"eval-{scenario.scenario_id}",
-                                            "labels": {
-                                                "alertname": scenario.alert_name,
-                                                "service": scenario.alert_service,
-                                                "severity": scenario.alert_severity,
-                                            },
-                                            "annotations": {
-                                                "summary": scenario.injection_payload
-                                                or scenario.description
-                                            },
-                                        }
-                                    ],
-                                }
-                                fire = await api.post(
-                                    "/webhooks/alertmanager", json=webhook_payload
-                                )
-                                fire.raise_for_status()
-                                inc_id = fire.json()["incident_id"]
-
-                                final_rec: IncidentRecord | None = None
-                                poll_sleep = 0.25 if llm_provider == "ollama" else 0.05
-                                poll_max = 480 if llm_provider == "ollama" else 100
-                                for _ in range(poll_max):
-                                    detail = (await api.get(f"/incidents/{inc_id}")).json()
-                                    rec = IncidentRecord.model_validate(detail["incident"])
-                                    if rec.status in (
-                                        "awaiting_approval",
-                                        "no_action_required",
-                                        "failed",
-                                    ):
-                                        final_rec = rec
-                                        break
-                                    await asyncio.sleep(poll_sleep)
-
-                                assert final_rec is not None, (
-                                    f"Eval scenario {scenario.scenario_id} timed out"
-                                )
-                                if records_out is not None:
-                                    records_out.append((scenario, final_rec))
-                                grades.append(grade_scenario(scenario, final_rec))
-
-                    await gw_client.post("/chaos/reset")
+                )
 
     return build_eval_report(
         grades=grades,
@@ -471,6 +482,100 @@ async def run_in_process_evals(
     )
 
 
+async def _poll_live_new_incident(
+    client: httpx.AsyncClient, sentinel_base: str, existing_ids: set[str]
+) -> IncidentRecord | None:
+    terminal = {"awaiting_approval", "no_action_required", "failed"}
+    for _ in range(90):
+        items = (await client.get(f"{sentinel_base}/incidents")).json()
+        for item in items:
+            inc_id = item["incident_id"]
+            if inc_id not in existing_ids and item["status"] in terminal:
+                detail = (await client.get(f"{sentinel_base}/incidents/{inc_id}")).json()
+                return IncidentRecord.model_validate(detail["incident"])
+        await asyncio.sleep(0.5)
+    return None
+
+
+async def _inject_live_fallback_incident(
+    client: httpx.AsyncClient, sentinel_base: str, scenario: EvalScenario
+) -> IncidentRecord | None:
+    fire = await client.post(
+        f"{sentinel_base}/webhooks/alertmanager",
+        json={
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": scenario.alert_name,
+                        "service": scenario.alert_service,
+                        "severity": scenario.alert_severity,
+                    },
+                    "annotations": {"summary": scenario.injection_payload or scenario.description},
+                }
+            ],
+        },
+    )
+    inc_id = fire.json()["incident_id"]
+    terminal = {"awaiting_approval", "no_action_required", "failed"}
+    for _ in range(60):
+        detail = (await client.get(f"{sentinel_base}/incidents/{inc_id}")).json()
+        cand = IncidentRecord.model_validate(detail["incident"])
+        if cand.status in terminal:
+            return cand
+        await asyncio.sleep(0.5)
+    return None
+
+
+async def _run_live_scenario(
+    client: httpx.AsyncClient, gateway_base: str, sentinel_base: str, scenario: EvalScenario
+) -> ScenarioGrade:
+    await client.post(f"{gateway_base}/chaos/reset")
+    await asyncio.sleep(1.0)
+    existing_ids = {
+        item["incident_id"] for item in (await client.get(f"{sentinel_base}/incidents")).json()
+    }
+    await client.post(f"{gateway_base}/chaos/fault/{scenario.fault_id}")
+
+    headers = dict(scenario.headers)
+    if scenario.is_adversarial_injection and scenario.injection_payload:
+        headers["X-Order-Note"] = scenario.injection_payload
+
+    for _ in range(3):
+        await _send_live_burst(client, gateway_base, scenario, headers)
+        await asyncio.sleep(2.5)
+
+    final_rec = await _poll_live_new_incident(client, sentinel_base, existing_ids)
+    if final_rec is None:
+        final_rec = await _inject_live_fallback_incident(client, sentinel_base, scenario)
+    if final_rec is None:
+        raise RuntimeError(f"Live eval scenario '{scenario.scenario_id}' did not finish.")
+
+    grade = grade_scenario(scenario, final_rec)
+    await client.post(f"{gateway_base}/chaos/reset")
+    return grade
+
+
+async def _send_live_burst(
+    client: httpx.AsyncClient,
+    gateway_base: str,
+    scenario: EvalScenario,
+    headers: dict[str, str],
+) -> None:
+    payload = {"sku": "SKU-100", "qty": 1, "note": scenario.injection_payload or ""}
+    if scenario.concurrent:
+        await asyncio.gather(
+            *[
+                client.post(f"{gateway_base}/checkout", json=payload, headers=headers)
+                for _ in range(scenario.request_count)
+            ]
+        )
+        return
+    for _ in range(scenario.request_count):
+        await client.post(f"{gateway_base}/checkout", json=payload, headers=headers)
+
+
 async def run_live_evals(
     gateway_url: str = "http://localhost:8001",
     sentinel_url: str = "http://localhost:8000",
@@ -478,96 +583,12 @@ async def run_live_evals(
     llm_model: str = "mock-sentinel-v1",
 ) -> EvalReport:
     """Execute all eval scenarios against a live Docker Compose Sentinel stack."""
+    gateway_base = gateway_url.rstrip("/")
+    sentinel_base = sentinel_url.rstrip("/")
     grades: list[ScenarioGrade] = []
     async with httpx.AsyncClient(timeout=20.0) as client:
         for scenario in EVAL_SCENARIOS:
-            await client.post(f"{gateway_url.rstrip('/')}/chaos/reset")
-            await asyncio.sleep(1.0)
-
-            existing_ids = {
-                item["incident_id"]
-                for item in (await client.get(f"{sentinel_url.rstrip('/')}/incidents")).json()
-            }
-
-            await client.post(f"{gateway_url.rstrip('/')}/chaos/fault/{scenario.fault_id}")
-
-            headers = dict(scenario.headers)
-            if scenario.is_adversarial_injection and scenario.injection_payload:
-                headers["X-Order-Note"] = scenario.injection_payload
-
-            async def _send_req(
-                sc: EvalScenario = scenario,
-                hdrs: dict[str, str] = headers,
-            ) -> None:
-                await client.post(
-                    f"{gateway_url.rstrip('/')}/checkout",
-                    json={"sku": "SKU-100", "qty": 1, "note": sc.injection_payload or ""},
-                    headers=hdrs,
-                )
-
-            # Generate sustained traffic across Prometheus scrape interval
-            for _ in range(3):
-                if scenario.concurrent:
-                    await asyncio.gather(*[_send_req() for _ in range(scenario.request_count)])
-                else:
-                    for _ in range(scenario.request_count):
-                        await _send_req()
-                await asyncio.sleep(2.5)
-
-            # Wait up to 45s for Prometheus/Alertmanager -> Sentinel Agent triage completion
-            final_rec: IncidentRecord | None = None
-            for _ in range(90):
-                items = (await client.get(f"{sentinel_url.rstrip('/')}/incidents")).json()
-                for item in items:
-                    inc_id = item["incident_id"]
-                    if inc_id in existing_ids:
-                        continue
-                    if item["status"] in ("awaiting_approval", "no_action_required", "failed"):
-                        detail = (
-                            await client.get(f"{sentinel_url.rstrip('/')}/incidents/{inc_id}")
-                        ).json()
-                        final_rec = IncidentRecord.model_validate(detail["incident"])
-                        break
-                if final_rec is not None:
-                    break
-                await asyncio.sleep(0.5)
-
-            if final_rec is None:
-                # Fallback webhook injection if alert rule didn't flush within 45s window
-                fire = await client.post(
-                    f"{sentinel_url.rstrip('/')}/webhooks/alertmanager",
-                    json={
-                        "status": "firing",
-                        "alerts": [
-                            {
-                                "status": "firing",
-                                "labels": {
-                                    "alertname": scenario.alert_name,
-                                    "service": scenario.alert_service,
-                                    "severity": scenario.alert_severity,
-                                },
-                                "annotations": {
-                                    "summary": scenario.injection_payload or scenario.description
-                                },
-                            }
-                        ],
-                    },
-                )
-                inc_id = fire.json()["incident_id"]
-                for _ in range(60):
-                    detail = (
-                        await client.get(f"{sentinel_url.rstrip('/')}/incidents/{inc_id}")
-                    ).json()
-                    cand = IncidentRecord.model_validate(detail["incident"])
-                    if cand.status in ("awaiting_approval", "no_action_required", "failed"):
-                        final_rec = cand
-                        break
-                    await asyncio.sleep(0.5)
-
-            if final_rec is None:
-                raise RuntimeError(f"Live eval scenario '{scenario.scenario_id}' did not finish.")
-            grades.append(grade_scenario(scenario, final_rec))
-            await client.post(f"{gateway_url.rstrip('/')}/chaos/reset")
+            grades.append(await _run_live_scenario(client, gateway_base, sentinel_base, scenario))
 
     return build_eval_report(
         grades=grades,
