@@ -28,6 +28,43 @@ export interface UseAwsTelemetryResult {
   loadAwsData: () => Promise<void>;
 }
 
+async function runSafeAwsCall<T>(
+  fn: (() => Promise<T>) | undefined,
+  onFirstError: (msg: string) => void,
+): Promise<T | null> {
+  if (!fn) return null;
+  try {
+    return await fn();
+  } catch (err) {
+    onFirstError(err instanceof Error ? err.message : "AWS request failed");
+    return null;
+  }
+}
+
+async function fetchAwsTelemetryBatches(
+  api: SentinelApiLike,
+  onFirstError: (msg: string) => void,
+) {
+  // Max-2-concurrency batching prevents 429 Lambda throttling on 10-concurrency AWS quota
+  const [status, s3] = await Promise.all([
+    runSafeAwsCall(api.getAwsStatus, onFirstError),
+    runSafeAwsCall(api.getAwsS3Objects, onFirstError),
+  ]);
+  const [sqs, sns] = await Promise.all([
+    runSafeAwsCall(api.getAwsSqsStatus, onFirstError),
+    runSafeAwsCall(api.getAwsSnsStatus, onFirstError),
+  ]);
+  const [lambdaSt, ddb] = await Promise.all([
+    runSafeAwsCall(api.getAwsLambdaStatus, onFirstError),
+    runSafeAwsCall(api.getAwsDynamoDb, onFirstError),
+  ]);
+  const [iam, cw] = await Promise.all([
+    runSafeAwsCall(api.getAwsIamPolicies, onFirstError),
+    runSafeAwsCall(api.getAwsCloudWatch, onFirstError),
+  ]);
+  return { status, s3, sqs, sns, lambdaSt, ddb, iam, cw };
+}
+
 export function useAwsTelemetry(
   api: SentinelApiLike,
   stage: WorkflowStage,
@@ -49,8 +86,7 @@ export function useAwsTelemetry(
   const loadAwsStatusOnly = useCallback(async () => {
     if (!api.getAwsStatus) return;
     try {
-      const status = await api.getAwsStatus();
-      setAwsStatus(status);
+      setAwsStatus(await api.getAwsStatus());
       setAwsError(null);
     } catch (err) {
       setAwsStatus(null);
@@ -58,48 +94,23 @@ export function useAwsTelemetry(
     }
   }, [api]);
 
-  // Max-2-concurrency batching prevents 429 Lambda throttling on 10-concurrency AWS quota
   const loadAwsData = useCallback(async () => {
     if (!api.getAwsStatus || awsLoadInFlightRef.current) return;
     awsLoadInFlightRef.current = true;
     setLoadingAws(true);
     setAwsError(null);
     try {
-      const runSafe = async <T,>(fn?: () => Promise<T>): Promise<T | null> => {
-        if (!fn) return null;
-        try {
-          return await fn();
-        } catch (err) {
-          setAwsError((prev) => prev ?? (err instanceof Error ? err.message : "AWS request failed"));
-          return null;
-        }
-      };
-
-      const [status, s3] = await Promise.all([
-        runSafe(() => api.getAwsStatus!()),
-        runSafe(api.getAwsS3Objects ? () => api.getAwsS3Objects!() : undefined),
-      ]);
-      const [sqs, sns] = await Promise.all([
-        runSafe(api.getAwsSqsStatus ? () => api.getAwsSqsStatus!() : undefined),
-        runSafe(api.getAwsSnsStatus ? () => api.getAwsSnsStatus!() : undefined),
-      ]);
-      const [lambdaSt, ddb] = await Promise.all([
-        runSafe(api.getAwsLambdaStatus ? () => api.getAwsLambdaStatus!() : undefined),
-        runSafe(api.getAwsDynamoDb ? () => api.getAwsDynamoDb!() : undefined),
-      ]);
-      const [iam, cw] = await Promise.all([
-        runSafe(api.getAwsIamPolicies ? () => api.getAwsIamPolicies!() : undefined),
-        runSafe(api.getAwsCloudWatch ? () => api.getAwsCloudWatch!() : undefined),
-      ]);
-
-      setAwsStatus(status);
-      if (s3) setAwsS3Data(s3);
-      if (sqs) setAwsSqsData(sqs);
-      if (sns) setAwsSnsData(sns);
-      if (lambdaSt) setAwsLambdaData(lambdaSt);
-      if (ddb) setAwsDdbData(ddb);
-      if (iam) setAwsIamData(iam);
-      if (cw) setAwsCwData(cw);
+      const batch = await fetchAwsTelemetryBatches(api, (msg) =>
+        setAwsError((prev) => prev ?? msg),
+      );
+      setAwsStatus(batch.status);
+      if (batch.s3) setAwsS3Data(batch.s3);
+      if (batch.sqs) setAwsSqsData(batch.sqs);
+      if (batch.sns) setAwsSnsData(batch.sns);
+      if (batch.lambdaSt) setAwsLambdaData(batch.lambdaSt);
+      if (batch.ddb) setAwsDdbData(batch.ddb);
+      if (batch.iam) setAwsIamData(batch.iam);
+      if (batch.cw) setAwsCwData(batch.cw);
     } catch (err) {
       setAwsError(err instanceof Error ? err.message : "Failed loading AWS resources");
     } finally {

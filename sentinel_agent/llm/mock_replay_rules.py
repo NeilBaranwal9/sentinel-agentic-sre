@@ -489,6 +489,46 @@ def build_test_evidence(
     return evidence
 
 
+def _format_test_regression_copy(
+    matched_pair: tuple[str, str] | None,
+    primary_src: str,
+    test_file: str,
+    failed_case: str,
+    tf: dict[str, Any],
+    commit_sha: str,
+    commit_subj: str,
+    diff_lines: list[str],
+) -> dict[str, Any]:
+    mismatch_desc = (
+        f"Expected `{matched_pair[1]}` instead of `{matched_pair[0]}`"
+        if matched_pair
+        else "Test expectation mismatch"
+    )
+    remediation_diff = "\n".join(diff_lines) or (
+        f"# Inspect {primary_src or test_file} against failing assertion in {failed_case}."
+    )
+    rem_summary = (
+        f"Restore `{matched_pair[1]}` in `{primary_src}` (replacing `{matched_pair[0]}`) "
+        "and verify npm test, lint, and build pass."
+        if matched_pair and primary_src
+        else f"Fix regression in `{primary_src or test_file}` and re-run test suite."
+    )
+    return {
+        "remediation_diff": remediation_diff,
+        "remediation_summary": rem_summary,
+        "confidence": 0.96 if primary_src and matched_pair else 0.78,
+        "summary": (
+            f"{mismatch_desc} detected by `{tf.get('command', 'npm test')}` "
+            f"in {test_file or ''}; verified in {primary_src or 'source tree'}."
+        ),
+        "explanation": (
+            f"Test runner `{tf.get('runner', 'vitest')}` failed `{tf.get('test_name', '')}` "
+            f"in `{test_file}`. Inspection of git commit `{commit_sha[:12]}` "
+            f"({commit_subj}) and source file `{primary_src}` confirms {mismatch_desc.lower()}."
+        ),
+    }
+
+
 def build_test_failure_report(context: TriageContext, parsed: dict[str, Any]) -> dict[str, Any]:
     tf = context.test_failure or {}
     test_file, _, pairs = extract_test_failure_clues(tf)
@@ -501,19 +541,8 @@ def build_test_failure_report(context: TriageContext, parsed: dict[str, Any]) ->
 
     diff_lines, matched_pair = derive_test_diff_and_pair(tf, test_file, primary_src, pairs, parsed)
     failed_case = str(tf.get("test_name") or "test suite")
-    remediation_diff = "\n".join(diff_lines) or (
-        f"# Inspect {primary_src or test_file} against failing assertion in {failed_case}."
-    )
-    mismatch_desc = (
-        f"Expected `{matched_pair[1]}` instead of `{matched_pair[0]}`"
-        if matched_pair
-        else "Test expectation mismatch"
-    )
-    rem_summary = (
-        f"Restore `{matched_pair[1]}` in `{primary_src}` (replacing `{matched_pair[0]}`) "
-        "and verify npm test, lint, and build pass."
-        if matched_pair and primary_src
-        else f"Fix regression in `{primary_src or test_file}` and re-run test suite."
+    copy = _format_test_regression_copy(
+        matched_pair, primary_src, test_file, failed_case, tf, commit_sha, commit_subj, diff_lines
     )
     return {
         "incident_id": context.incident_id,
@@ -522,24 +551,17 @@ def build_test_failure_report(context: TriageContext, parsed: dict[str, Any]) ->
         "is_false_positive": False,
         "affected_service": context.service,
         "title": f"Code regression in {primary_src or context.service} failing {failed_case}",
-        "summary": (
-            f"{mismatch_desc} detected by `{tf.get('command', 'npm test')}` "
-            f"in {test_file or context.service}; verified in {primary_src or 'source tree'}."
-        ),
-        "root_cause_explanation": (
-            f"Test runner `{tf.get('runner', 'vitest')}` failed `{tf.get('test_name', '')}` "
-            f"in `{test_file}`. Inspection of git commit `{commit_sha[:12]}` "
-            f"({commit_subj}) and source file `{primary_src}` confirms {mismatch_desc.lower()}."
-        ),
-        "confidence": 0.96 if primary_src and matched_pair else 0.78,
+        "summary": copy["summary"],
+        "root_cause_explanation": copy["explanation"],
+        "confidence": copy["confidence"],
         "cited_trace_ids": [],
         "cited_files": cited_files,
         "runbook_used": "",
         "evidence": build_test_evidence(
             tf, test_file, failed_case, commit_sha, commit_subj, cited_files
         ),
-        "remediation_summary": rem_summary,
-        "remediation_diff": remediation_diff,
+        "remediation_summary": copy["remediation_summary"],
+        "remediation_diff": copy["remediation_diff"],
         "recommended_action": "apply_patch",
     }
 

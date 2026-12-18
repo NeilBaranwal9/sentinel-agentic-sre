@@ -191,34 +191,48 @@ def _authorize_webhook_or_operator(
         raise HTTPException(status_code=401, detail=error_detail)
 
 
+def _validated_repo_url(raw: str | None) -> str:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        return validate_github_repo_url(cleaned)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _validated_local_repo_path(raw: str | None) -> str:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    resolved = Path(cleaned).expanduser().resolve()
+    if not resolved.exists() or not resolved.is_dir():
+        raise HTTPException(
+            status_code=400,
+            detail="Target local repository path does not exist or is not a directory.",
+        )
+    return str(resolved)
+
+
+def _validated_rel_file_path(raw: str | None) -> str:
+    raw_fp = (raw or "").strip().replace("\\", "/")
+    if not raw_fp:
+        return ""
+    invalid = (
+        "\x00" in raw_fp or raw_fp.startswith("/") or ":" in raw_fp or ".." in raw_fp.split("/")
+    )
+    if invalid:
+        raise HTTPException(status_code=400, detail="Invalid relative file_path.")
+    return raw_fp
+
+
 def _validate_custom_targets(
     payload: CustomTriageRequest,
     cfg: Settings,
 ) -> tuple[str, str]:
-    validated_repo_url = ""
-    if payload.repo_url and payload.repo_url.strip():
-        try:
-            validated_repo_url = validate_github_repo_url(payload.repo_url)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    validated_repo_path = ""
-    if payload.repo_path and payload.repo_path.strip():
-        resolved = Path(payload.repo_path.strip()).expanduser().resolve()
-        if not resolved.exists() or not resolved.is_dir():
-            raise HTTPException(
-                status_code=400,
-                detail="Target local repository path does not exist or is not a directory.",
-            )
-        validated_repo_path = str(resolved)
-
-    clean_file_path = ""
-    if payload.file_path and payload.file_path.strip():
-        raw_fp = payload.file_path.strip().replace("\\", "/")
-        if "\x00" in raw_fp or raw_fp.startswith("/") or ":" in raw_fp or ".." in raw_fp.split("/"):
-            raise HTTPException(status_code=400, detail="Invalid relative file_path.")
-        clean_file_path = raw_fp
-
+    validated_repo_url = _validated_repo_url(payload.repo_url)
+    validated_repo_path = _validated_local_repo_path(payload.repo_path)
+    clean_file_path = _validated_rel_file_path(payload.file_path)
     repo_label = validated_repo_url or validated_repo_path or str(cfg.effective_repo_root)
     return repo_label, clean_file_path
 

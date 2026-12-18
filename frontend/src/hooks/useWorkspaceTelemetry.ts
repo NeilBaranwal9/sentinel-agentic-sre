@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import type { SentinelApiLike } from "../App";
-import { probeBackendHealth } from "../api/client";
-import { loadWorkspaceState } from "../lib/workspaceStore";
+import {
+  fetchDemoAndAuthState,
+  fetchSentinel2Snapshot,
+  initialAuthFromWorkspace,
+  syncEvalReports,
+  syncWorkspaceRefresh,
+  useIncidentStreamSubscription,
+  useWorkspacePollLoop,
+} from "./useWorkspaceSync";
 import type {
   AuthSessionStatus,
   BenchmarkReport,
@@ -24,64 +31,6 @@ import type {
 export interface FlashMessageState {
   kind: "error" | "success" | "info";
   text: string;
-}
-
-const STREAM_REFRESH_EVENTS = new Set([
-  "tool_call_completed",
-  "report_completed",
-  "investigation_failed",
-  "approval_updated",
-  "remediation_proposed",
-  "remediation_updated",
-  "github_pr_created",
-  "execution_proposed",
-  "execution_updated",
-  "execution_completed",
-  "incident.analyzed",
-]);
-
-function initialAuthFromWorkspace(): AuthSessionStatus | null {
-  const op = loadWorkspaceState().operatorSession;
-  if (!op.authenticated) return null;
-  return {
-    authenticated: true,
-    role: op.role,
-    actor: op.actor,
-    demo_mode: true,
-    auth_enforced: false,
-    operator_login_enabled: true,
-    environment: "cloudflare-serverless",
-  };
-}
-
-function safeResolve<T>(promise: Promise<T> | undefined, fallback: T): Promise<T> {
-  return promise ? promise.catch(() => fallback) : Promise.resolve(fallback);
-}
-
-async function fetchSentinel2Snapshot(api: SentinelApiLike, incidentId: string | null) {
-  const incFilter = incidentId ?? undefined;
-  const [remList, prList, execList, k8s, pms, pma] = await Promise.all([
-    safeResolve(api.listRemediations?.(incFilter), [] as RemediationProposal[]),
-    safeResolve(api.listGitHubPRs?.(incFilter), [] as GitHubPRRecord[]),
-    safeResolve(api.listExecutions?.(incFilter), [] as ExecutionRecord[]),
-    safeResolve(api.getK8sState?.(), null as K8sClusterState | null),
-    safeResolve(api.listPostmortems?.(), [] as PostmortemRecord[]),
-    safeResolve(api.getPostmortemAnalytics?.(), null as PostmortemAnalytics | null),
-  ]);
-  return { remList, prList, execList, k8s, pms, pma };
-}
-
-async function fetchDemoAndAuthState(api: SentinelApiLike, isCustomInjectedApi: boolean) {
-  let reachable: boolean | null = null;
-  if (!isCustomInjectedApi) {
-    const probe = await probeBackendHealth();
-    reachable = probe.reachable;
-  }
-  const [auth, scenarios] = await Promise.all([
-    safeResolve(api.getAuthSession?.(), null as AuthSessionStatus | null),
-    safeResolve(api.getDemoScenarios?.(), [] as DemoScenarioSpec[]),
-  ]);
-  return { reachable, auth, scenarios };
 }
 
 export function useWorkspaceTelemetry(
@@ -167,89 +116,43 @@ export function useWorkspaceTelemetry(
   }, [api, isCustomInjectedApi]);
 
   const refreshAll = useCallback(
-    async (preserveDetail = false) => {
-      try {
-        const [chaos, list] = await Promise.all([api.getChaosStatus(), api.listIncidents(50)]);
-        setChaosStatus(chaos);
-        setIncidents(list);
-        const hasSelected = Boolean(selectedId && list.some((i) => i.incident_id === selectedId));
-        if (list.length > 0 && !hasSelected) setSelectedId(list[0].incident_id);
-        if (list.length === 0) {
-          setSelectedId(null);
-          setSelectedDetail(null);
-        }
-        const activeId = hasSelected ? selectedId : list[0]?.incident_id ?? null;
-        if (hasSelected && !preserveDetail && selectedId) {
-          await Promise.all([loadIncidentDetail(selectedId), loadSentinel2Data(selectedId)]);
-        } else {
-          await loadSentinel2Data(activeId);
-        }
-      } catch (err) {
-        setFlashMessage({
-          kind: "error",
-          text: err instanceof Error ? err.message : "Failed polling workspace status",
-        });
-      }
-    },
+    (preserveDetail = false) =>
+      syncWorkspaceRefresh({
+        api,
+        selectedId,
+        preserveDetail,
+        setChaosStatus,
+        setIncidents,
+        setSelectedId,
+        setSelectedDetail,
+        setFlashMessage,
+        loadIncidentDetail,
+        loadSentinel2Data,
+      }),
     [api, selectedId, loadIncidentDetail, loadSentinel2Data],
   );
 
-  const loadEvals = useCallback(async () => {
-    setLoadingEvals(true);
-    try {
-      const [report, bench, hist] = await Promise.all([
-        api.getLatestEvals(),
-        safeResolve(api.getBenchmarks?.(), null as BenchmarkReport | null),
-        safeResolve(api.getBenchmarkHistory?.(), [] as BenchmarkReport[]),
-      ]);
-      setEvalReport(report);
-      if (bench) setBenchmarkReport(bench);
-      setBenchmarkHistory(hist);
-    } catch (err) {
-      setFlashMessage({
-        kind: "error",
-        text: err instanceof Error ? err.message : "Failed fetching eval scorecard",
-      });
-    } finally {
-      setLoadingEvals(false);
-    }
-  }, [api]);
+  const loadEvals = useCallback(
+    () =>
+      syncEvalReports({
+        api,
+        setLoadingEvals,
+        setEvalReport,
+        setBenchmarkReport,
+        setBenchmarkHistory,
+        setFlashMessage,
+      }),
+    [api],
+  );
 
-  // Never call /api/aws/* outside Stage 4 ("workspace")
-  useEffect(() => {
-    if (stage !== "workspace") return;
-    void loadDemoAndAuth();
-    void refreshAll();
-    void loadEvals();
-    onSyncAwsOnWorkspaceEnter();
-    const timer = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      void refreshAll();
-    }, 3000);
-    return () => window.clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stage]);
-
-  useEffect(() => {
-    if (stage !== "workspace" || !selectedId) {
-      if (!selectedId) {
-        setSelectedDetail(null);
-        setLiveEvents([]);
-      }
-      return;
-    }
-    setLiveEvents([]);
-    void loadIncidentDetail(selectedId);
-    void loadSentinel2Data(selectedId);
-    return api.subscribeIncidentStream(selectedId, (ev) => {
-      setLiveEvents((prev) => [...prev.slice(-80), ev]);
-      if (STREAM_REFRESH_EVENTS.has(ev.event)) {
-        void loadIncidentDetail(selectedId);
-        void refreshAll();
-        void loadSentinel2Data(selectedId);
-      }
-    });
-  }, [stage, api, selectedId, loadIncidentDetail, refreshAll, loadSentinel2Data]);
+  useWorkspacePollLoop(stage, loadDemoAndAuth, refreshAll, loadEvals, onSyncAwsOnWorkspaceEnter);
+  useIncidentStreamSubscription(stage, api, selectedId, {
+    setSelectedDetail,
+    setLiveEvents,
+    loadIncidentDetail,
+    refreshAll,
+    loadSentinel2Data,
+  });
 
   return {
     authStatus,
