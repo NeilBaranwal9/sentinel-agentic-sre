@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Cloud, Cpu, FileText, Lock, LogOut, Play, Plug, ShieldAlert, Sparkles, Unlock, Wrench } from "lucide-react";
-import { isStaticDemoActive, sentinelApi } from "./api/client";
+import { isAwsLiveMode, isStaticDemoActive, sentinelApi } from "./api/client";
 import { AwsArchitectureTab } from "./components/AwsArchitectureTab";
 import { ChaosControlPanel } from "./components/ChaosControlPanel";
 import { EvalScorecardTab } from "./components/EvalScorecardTab";
@@ -15,6 +15,7 @@ import type {
   AWSCloudWatchResponse,
   AWSDynamoDBResponse,
   AWSIAMResponse,
+  AWSLambdaStatusResponse,
   AWSS3ObjectsResponse,
   AWSSNSStatusResponse,
   AWSSQSStatusResponse,
@@ -92,29 +93,75 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
   const [awsDdb, setAwsDdb] = useState<AWSDynamoDBResponse | null>(null);
   const [awsIam, setAwsIam] = useState<AWSIAMResponse | null>(null);
   const [awsCw, setAwsCw] = useState<AWSCloudWatchResponse | null>(null);
+  const [awsLambdaStatus, setAwsLambdaStatus] = useState<AWSLambdaStatusResponse | null>(null);
+  const [awsError, setAwsError] = useState<string | null>(null);
   const [loadingAws, setLoadingAws] = useState(false);
+  const awsLoadInFlightRef = useRef(false);
+
+  const loadAwsStatusOnly = useCallback(async () => {
+    if (!api.getAwsStatus) return;
+    try {
+      const st = await api.getAwsStatus();
+      setAwsStatus(st);
+      if (st.provider === "aws" && st.healthy === false) {
+        setAwsError(st.localstack_error ?? "Live AWS status check reported unhealthy.");
+      } else {
+        setAwsError(null);
+      }
+    } catch (err) {
+      setAwsError(err instanceof Error ? err.message : "Failed querying AWS status.");
+    }
+  }, [api]);
 
   const loadAwsData = useCallback(async () => {
-    if (!api.getAwsStatus) return;
+    if (!api.getAwsStatus || awsLoadInFlightRef.current) return;
+    awsLoadInFlightRef.current = true;
     setLoadingAws(true);
+    setAwsError(null);
     try {
-      const [st, s3Res, sqsRes, snsRes, ddbRes, iamRes, cwRes] = await Promise.allSettled([
-        api.getAwsStatus(),
+      // Cap concurrent AWS Lambda calls to max 2 in-flight to respect account concurrency limits.
+      try {
+        const st = await api.getAwsStatus();
+        setAwsStatus(st);
+        if (st.provider === "aws" && st.healthy === false) {
+          setAwsError(st.localstack_error ?? "Live AWS status check reported unhealthy.");
+        }
+      } catch (err) {
+        setAwsStatus(null);
+        setAwsError(err instanceof Error ? err.message : "Failed querying AWS status.");
+      }
+
+      const [s3Res, sqsRes] = await Promise.allSettled([
         api.getAwsS3Objects ? api.getAwsS3Objects() : Promise.resolve(null),
         api.getAwsSqsStatus ? api.getAwsSqsStatus() : Promise.resolve(null),
+      ]);
+      if (s3Res.status === "fulfilled" && s3Res.value) setAwsS3(s3Res.value);
+      if (sqsRes.status === "fulfilled" && sqsRes.value) setAwsSqs(sqsRes.value);
+
+      const [snsRes, ddbRes] = await Promise.allSettled([
         api.getAwsSnsStatus ? api.getAwsSnsStatus() : Promise.resolve(null),
         api.getAwsDynamoDb ? api.getAwsDynamoDb() : Promise.resolve(null),
+      ]);
+      if (snsRes.status === "fulfilled" && snsRes.value) setAwsSns(snsRes.value);
+      if (ddbRes.status === "fulfilled" && ddbRes.value) setAwsDdb(ddbRes.value);
+
+      const [iamRes, cwRes] = await Promise.allSettled([
         api.getAwsIamPolicies ? api.getAwsIamPolicies() : Promise.resolve(null),
         api.getAwsCloudWatch ? api.getAwsCloudWatch() : Promise.resolve(null),
       ]);
-      if (st.status === "fulfilled") setAwsStatus(st.value);
-      if (s3Res.status === "fulfilled" && s3Res.value) setAwsS3(s3Res.value);
-      if (sqsRes.status === "fulfilled" && sqsRes.value) setAwsSqs(sqsRes.value);
-      if (snsRes.status === "fulfilled" && snsRes.value) setAwsSns(snsRes.value);
-      if (ddbRes.status === "fulfilled" && ddbRes.value) setAwsDdb(ddbRes.value);
       if (iamRes.status === "fulfilled" && iamRes.value) setAwsIam(iamRes.value);
       if (cwRes.status === "fulfilled" && cwRes.value) setAwsCw(cwRes.value);
+
+      if (api.getAwsLambdaStatus) {
+        try {
+          const lamVal = await api.getAwsLambdaStatus();
+          if (lamVal) setAwsLambdaStatus(lamVal);
+        } catch {
+          // Non-fatal secondary status
+        }
+      }
     } finally {
+      awsLoadInFlightRef.current = false;
       setLoadingAws(false);
     }
   }, [api]);
@@ -227,13 +274,22 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
     void loadDemoAndAuth();
     void refreshAll();
     void loadEvals();
-    void loadAwsData();
-    void loadSentinel2Data(selectedId);
+    void loadAwsStatusOnly();
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       void refreshAll();
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [loadDemoAndAuth, refreshAll, loadEvals, loadAwsData, loadSentinel2Data, selectedId]);
+  }, [loadDemoAndAuth, refreshAll, loadEvals, loadAwsStatusOnly]);
+
+  useEffect(() => {
+    if (activeTab !== "aws") return;
+    const heartbeat = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void loadAwsStatusOnly();
+    }, 90_000);
+    return () => window.clearInterval(heartbeat);
+  }, [activeTab, loadAwsStatusOnly]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -404,23 +460,7 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
                 <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-sky-300">
                   SRE Agent
                 </span>
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-2 text-[11px]">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="rounded bg-amber-500/20 px-2 py-0.5 font-bold uppercase text-amber-300 ring-1 ring-amber-500/30">
-              {awsStatus?.environment_badge ?? "LOCAL AWS EMULATION — NO AWS RESOURCES DEPLOYED"}
-            </span>
-            <span className="rounded bg-sky-500/20 px-2 py-0.5 font-bold uppercase text-sky-300 ring-1 ring-sky-500/30">
-              {awsStatus?.iac_badge ?? "TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED"}
-            </span>
-          </div>
-          {isStaticDemoActive() && (
-            <span className="text-slate-400">
-              Cloudflare Pages Static Mode (No live backend attached · Zero AWS spend)
-            </span>
-          )}
-        </div>
-
-        {isDemoPublic && (
+                {isDemoPublic && (
                   <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-300 ring-1 ring-amber-500/40">
                     Public Demo Mode
                   </span>
@@ -479,7 +519,12 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
               }`}
             >
               <Cloud className="h-3.5 w-3.5" />
-              AWS &amp; LocalStack
+              {!awsError &&
+              awsStatus?.provider === "aws" &&
+              awsStatus?.emulator === false &&
+              awsStatus?.healthy
+                ? "Live AWS Cloud"
+                : "AWS & LocalStack"}
             </button>
             <button
               type="button"
@@ -563,17 +608,48 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
       <main className="mx-auto max-w-7xl space-y-5 px-4 py-5">
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-2 text-[11px]">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="rounded bg-amber-500/20 px-2 py-0.5 font-bold uppercase text-amber-300 ring-1 ring-amber-500/30">
-              {awsStatus?.environment_badge ?? "LOCAL AWS EMULATION — NO AWS RESOURCES DEPLOYED"}
-            </span>
-            <span className="rounded bg-sky-500/20 px-2 py-0.5 font-bold uppercase text-sky-300 ring-1 ring-sky-500/30">
-              {awsStatus?.iac_badge ?? "TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED"}
-            </span>
+            {!awsError &&
+            awsStatus?.provider === "aws" &&
+            awsStatus?.emulator === false &&
+            awsStatus?.healthy ? (
+              <>
+                <span className="rounded bg-emerald-500/20 px-2 py-0.5 font-bold uppercase text-emerald-300 ring-1 ring-emerald-500/40">
+                  LIVE AWS
+                </span>
+                <span className="rounded bg-sky-500/20 px-2 py-0.5 font-bold uppercase text-sky-300 ring-1 ring-sky-500/30">
+                  {awsStatus.iac_badge}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="rounded bg-indigo-500/20 px-2 py-0.5 font-bold uppercase text-indigo-300 ring-1 ring-indigo-500/30">
+                  {isAwsLiveMode() || awsError
+                    ? "LIVE AWS — UNAVAILABLE"
+                    : awsStatus?.is_static_snapshot || isStaticDemoActive()
+                    ? "STATIC DEMO"
+                    : "LOCALSTACK"}
+                </span>
+                <span className="rounded bg-amber-500/20 px-2 py-0.5 font-bold uppercase text-amber-300 ring-1 ring-amber-500/30">
+                  {awsStatus?.environment_badge ?? "LOCAL AWS EMULATION — NO AWS RESOURCES DEPLOYED"}
+                </span>
+                <span className="rounded bg-sky-500/20 px-2 py-0.5 font-bold uppercase text-sky-300 ring-1 ring-sky-500/30">
+                  {awsStatus?.iac_badge ?? "TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED"}
+                </span>
+              </>
+            )}
           </div>
-          {isStaticDemoActive() && (
-            <span className="text-slate-400">
-              Cloudflare Pages Static Mode (No live backend attached · Zero AWS spend)
+          {!awsError && awsStatus?.provider === "aws" && awsStatus?.healthy ? (
+            <span className="text-emerald-300">
+              Live Region: {awsStatus.region ?? "us-east-1"} · Account:{" "}
+              {awsStatus.masked_account_id ?? "****"}
             </span>
+          ) : (
+            isStaticDemoActive() &&
+            !isAwsLiveMode() && (
+              <span className="text-slate-400">
+                Cloudflare Pages Static Mode (No live backend attached · Zero AWS spend)
+              </span>
+            )
           )}
         </div>
 
@@ -719,6 +795,10 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
             ddbData={awsDdb}
             iamData={awsIam}
             cwData={awsCw}
+            lambdaStatusData={awsLambdaStatus}
+            awsError={awsError}
+            isStaticMode={isStaticDemoActive()}
+            isLiveModeConfigured={isAwsLiveMode()}
             loading={loadingAws}
             onRefresh={() => void loadAwsData()}
             onRunPipeline={async (sid) => (api.runAwsPipeline ? await api.runAwsPipeline(sid) : null)}

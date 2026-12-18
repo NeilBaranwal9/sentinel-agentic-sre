@@ -454,12 +454,39 @@ export interface AWSServiceStatusEntry {
   localstack_state: string;
   botocore_api: string;
   terraform_file: string;
-  status: "live_localstack" | "not_connected" | "terraform_validated_only";
+  status: "live_aws" | "live_localstack" | "not_connected" | "terraform_validated_only";
   limitations: string;
 }
 
+export interface AWSLastOperation {
+  operation: string;
+  timestamp: string;
+}
+
+export interface AWSLambdaFunctionSummary {
+  function_name: string;
+  function_arn: string;
+  runtime: string;
+  handler: string;
+  state: string;
+  memory_size: number;
+  timeout: number;
+  last_modified: string;
+  architectures: string[];
+}
+
+export interface AWSLambdaStatusResponse {
+  mode: string;
+  functions: AWSLambdaFunctionSummary[];
+}
+
 export interface AWSStatusResponse {
+  provider?: "aws" | "localstack";
+  emulator?: boolean;
   actual_aws_deployed: boolean;
+  healthy?: boolean;
+  region?: string;
+  masked_account_id?: string;
   environment_badge: string;
   iac_badge: string;
   zero_cost_local_only: boolean;
@@ -468,6 +495,8 @@ export interface AWSStatusResponse {
   localstack_reachable: boolean;
   localstack_version: string;
   localstack_error?: string | null;
+  resource_identifiers?: Record<string, string>;
+  last_successful_operation?: AWSLastOperation | null;
   services: AWSServiceStatusEntry[];
   is_static_snapshot?: boolean;
 }
@@ -484,6 +513,8 @@ export interface AWSPipelineRunResponse {
   pipeline_run_id: string;
   incident_id: string;
   scenario_key: string;
+  provider?: "aws" | "localstack";
+  emulator?: boolean;
   actual_aws_deployed: boolean;
   execution_source: string;
   completed_at: string;

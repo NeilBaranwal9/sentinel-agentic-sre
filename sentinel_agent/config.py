@@ -77,7 +77,8 @@ class Settings(BaseSettings):
         default_factory=lambda: str(Path(tempfile.gettempdir()) / "sentinel_postmortems")
     )
 
-    # Zero-Cost LocalStack / AWS SDK Integration (no paid AWS calls permitted when local_only=true)
+    # Zero-Cost LocalStack & Live AWS Provider Integration
+    aws_provider: Literal["localstack", "live"] = "localstack"
     aws_integration_enabled: bool = False
     aws_zero_cost_local_only: bool = True
     aws_endpoint_url: str = ""
@@ -87,10 +88,17 @@ class Settings(BaseSettings):
     aws_s3_bucket: str = "sentinel-incidents-local"
     aws_sqs_queue_name: str = "sentinel-incident-queue"
     aws_sqs_dlq_name: str = "sentinel-incident-dlq"
+    aws_sqs_dlq_probe_queue_name: str = "sentinel-incident-dlq-probe"
+    aws_sqs_alerts_archive_queue_name: str = "sentinel-incident-alerts-archive"
     aws_sns_topic_name: str = "sentinel-incident-alerts"
+    aws_sns_topic_arn: str = ""
     aws_dynamodb_table_name: str = "sentinel-incidents"
     aws_lambda_function_name: str = "sentinel-incident-normalizer"
+    aws_lambda_api_function_name: str = "sentinel-live-api"
     aws_cw_log_group: str = "/sentinel/incidents"
+    aws_cw_metric_namespace: str = "Sentinel/Observability"
+    aws_cw_alarm_name: str = "sentinel-critical-incidents-alarm"
+    aws_iam_role_prefix: str = "sentinel"
 
     # Runtime security, auth & public demo controls
     environment: Literal["dev", "staging", "prod"] = "dev"
@@ -140,6 +148,9 @@ class Settings(BaseSettings):
                 self.session_signing_secret,
                 self.alertmanager_webhook_secret,
                 self.test_failure_webhook_secret,
+                self.aws_secret_access_key
+                if self.aws_provider == "live" and self.aws_secret_access_key.strip() != "test"
+                else "",
             )
             if s.strip()
         ]

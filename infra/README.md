@@ -1,7 +1,8 @@
 # Sentinel AWS Infrastructure Guide
 
-> **`TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED`**
-> **Zero-Cost Guarantee:** Nothing in this repository provisions AWS resources, creates paid infrastructure, or executes `terraform apply` / `cdk deploy`. All runtime AWS testing runs strictly against local `localstack/localstack:4.4.0` (`₹0`).
+> **Two Deployment Tracks:**
+> 1. **Live Serverless Demo (`infra/terraform/live-demo/`)** — Deployed on AWS Free Tier (`$0.00/mo` with `$1.00` AWS Budgets guardrail): 2× Python 3.12 ARM64 Lambdas, `AWS_IAM` Function URL fronted by Cloudflare Pages SigV4 proxy (`frontend/functions/api/aws/[[path]].ts`), DynamoDB `PAY_PER_REQUEST`, SQS + DLQ, SNS, SSE-S3, and 7-day CloudWatch Logs.
+> 2. **Full ECS Fargate Blueprint (`infra/terraform/`)** — Production-aligned IaC (`terraform validate` / `fmt` verified); runtime tests run locally against `localstack/localstack:4.4.0` (`$0`) without provisioning paid NAT/ALB/RDS/Fargate resources.
 
 This directory contains production-aligned Terraform IaC describing how **Sentinel** would deploy onto AWS with least-privilege IAM, private networking, secret injection, SQS/SNS eventing, DynamoDB, Lambda normalization, and cost controls.
 

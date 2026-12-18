@@ -20,6 +20,7 @@ import type {
   AWSDynamoDBResponse,
   AWSIAMResponse,
   AWSLambdaInvokeResponse,
+  AWSLambdaStatusResponse,
   AWSPipelineRunResponse,
   AWSS3ObjectsResponse,
   AWSSNSStatusResponse,
@@ -35,6 +36,10 @@ export interface AwsArchitectureTabProps {
   ddbData: AWSDynamoDBResponse | null;
   iamData: AWSIAMResponse | null;
   cwData: AWSCloudWatchResponse | null;
+  lambdaStatusData?: AWSLambdaStatusResponse | null;
+  awsError?: string | null;
+  isStaticMode?: boolean;
+  isLiveModeConfigured?: boolean;
   loading: boolean;
   onRefresh: () => void;
   onRunPipeline: (scenarioId: string) => Promise<AWSPipelineRunResponse | null>;
@@ -51,6 +56,10 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
   ddbData,
   iamData,
   cwData,
+  lambdaStatusData,
+  awsError,
+  isStaticMode = false,
+  isLiveModeConfigured = false,
   loading,
   onRefresh,
   onRunPipeline,
@@ -61,18 +70,39 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
   const [scenarioId, setScenarioId] = useState("demo-db-pool");
   const [forceLambdaError, setForceLambdaError] = useState(false);
   const [busyPipeline, setBusyPipeline] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [pipelineRun, setPipelineRun] = useState<AWSPipelineRunResponse | null>(null);
   const [dlqResult, setDlqResult] = useState<AWSDlqSimResponse | null>(null);
   const [lambdaResult, setLambdaResult] = useState<AWSLambdaInvokeResponse | null>(null);
   const [selectedS3Preview, setSelectedS3Preview] = useState<{ key: string; content: string } | null>(null);
   const [expandedRole, setExpandedRole] = useState<string | null>(null);
 
+  const isLiveVerified = Boolean(
+    !awsError &&
+      awsStatus?.provider === "aws" &&
+      awsStatus?.emulator === false &&
+      awsStatus?.healthy === true
+  );
+  const modePill: "LIVE AWS" | "STATIC DEMO" | "LOCALSTACK" | "LIVE AWS — UNAVAILABLE" =
+    awsError || (isLiveModeConfigured && !isLiveVerified)
+      ? isLiveModeConfigured || awsStatus?.provider === "aws"
+        ? "LIVE AWS — UNAVAILABLE"
+        : "LOCALSTACK"
+      : isLiveVerified
+      ? "LIVE AWS"
+      : awsStatus?.is_static_snapshot || isStaticMode
+      ? "STATIC DEMO"
+      : "LOCALSTACK";
+
   const handleRunPipeline = async () => {
     setBusyPipeline(true);
+    setActionError(null);
     try {
       const res = await onRunPipeline(scenarioId);
       if (res) setPipelineRun(res);
       onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Pipeline execution failed.");
     } finally {
       setBusyPipeline(false);
     }
@@ -80,10 +110,13 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
 
   const handleDlqTest = async () => {
     setBusyPipeline(true);
+    setActionError(null);
     try {
       const res = await onSimulateDlq();
       if (res) setDlqResult(res);
       onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "SQS DLQ redrive simulation failed.");
     } finally {
       setBusyPipeline(false);
     }
@@ -91,17 +124,25 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
 
   const handleLambdaInvoke = async () => {
     setBusyPipeline(true);
+    setActionError(null);
     try {
       const res = await onInvokeLambda(scenarioId, forceLambdaError);
       if (res) setLambdaResult(res);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "AWS Lambda invocation failed.");
     } finally {
       setBusyPipeline(false);
     }
   };
 
   const handleInspectS3 = async (key: string) => {
-    const obj = await onFetchS3Object(key);
-    if (obj) setSelectedS3Preview(obj);
+    setActionError(null);
+    try {
+      const obj = await onFetchS3Object(key);
+      if (obj) setSelectedS3Preview(obj);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed reading S3 object.");
+    }
   };
 
   return (
@@ -111,23 +152,59 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-950/60 px-2.5 py-1 text-[11px] font-bold tracking-wide text-amber-300">
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-bold tracking-wide ${
+                  modePill === "LIVE AWS"
+                    ? "border-emerald-500/50 bg-emerald-950/60 text-emerald-300"
+                    : modePill === "LIVE AWS — UNAVAILABLE"
+                    ? "border-rose-500/50 bg-rose-950/60 text-rose-300"
+                    : modePill === "STATIC DEMO"
+                    ? "border-indigo-500/40 bg-indigo-950/60 text-indigo-300"
+                    : "border-amber-500/40 bg-amber-950/60 text-amber-300"
+                }`}
+              >
                 <Cloud className="h-3.5 w-3.5" />
-                {awsStatus?.environment_badge ?? "LOCAL AWS EMULATION — NO AWS RESOURCES DEPLOYED"}
+                {modePill}
               </span>
+              {!isLiveVerified && (
+                <span className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-950/60 px-2.5 py-1 text-[11px] font-bold tracking-wide text-amber-300">
+                  {awsStatus?.environment_badge ?? "LOCAL AWS EMULATION — NO AWS RESOURCES DEPLOYED"}
+                </span>
+              )}
               <span className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-950/60 px-2.5 py-1 text-[11px] font-bold tracking-wide text-sky-300">
                 <Layers className="h-3.5 w-3.5" />
-                {awsStatus?.iac_badge ?? "TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED"}
+                {awsStatus?.iac_badge ??
+                  (isLiveVerified
+                    ? "TERRAFORM — LIVE SERVERLESS STACK"
+                    : "TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED")}
               </span>
             </div>
             <h2 className="mt-2.5 text-base font-bold text-slate-100">
-              Zero-Cost AWS Architecture &amp; Event Pipeline
+              {isLiveVerified
+                ? "Live AWS Serverless Architecture & Event Pipeline"
+                : "Zero-Cost AWS Architecture & Event Pipeline"}
             </h2>
-            <p className="mt-0.5 text-xs text-slate-400">
-              Executed locally via <code className="text-sky-300">boto3</code> against{" "}
-              <code className="text-sky-300">localstack/localstack:4.4.0</code> ({awsStatus?.localstack_reachable ? "Connected" : "Static Demo / Offline"})
-              with zero cloud credentials, zero Terraform apply, and ₹0 cloud billing.
-            </p>
+            {isLiveVerified && awsStatus ? (
+              <p className="mt-0.5 text-xs text-slate-300">
+                Connected directly via Cloudflare Pages Function (SigV4 IAM) → AWS Lambda Function URL in{" "}
+                <code className="text-emerald-300">{awsStatus.region ?? "us-east-1"}</code> · Account{" "}
+                <code className="text-emerald-300">{awsStatus.masked_account_id ?? "****"}</code> · Health:{" "}
+                <strong className="text-emerald-300">Verified</strong>
+                {awsStatus.last_successful_operation && (
+                  <>
+                    {" "}
+                    · Last AWS op: <code className="text-sky-300">{awsStatus.last_successful_operation.operation}</code> (
+                    {awsStatus.last_successful_operation.timestamp})
+                  </>
+                )}
+              </p>
+            ) : (
+              <p className="mt-0.5 text-xs text-slate-400">
+                Executed via <code className="text-sky-300">boto3</code> against{" "}
+                <code className="text-sky-300">localstack/localstack:4.4.0</code> (
+                {awsStatus?.localstack_reachable ? "Connected" : modePill}) without provisioning real AWS resources.
+              </p>
+            )}
           </div>
           <button
             type="button"
@@ -136,9 +213,29 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            Refresh Telemetry
+            {loading ? "Refreshing..." : "Refresh Telemetry"}
           </button>
         </div>
+
+        {(awsError || actionError) && (
+          <div
+            role="alert"
+            className="mt-3 rounded-lg border border-rose-500/50 bg-rose-950/60 px-3.5 py-2 text-xs text-rose-200"
+          >
+            <strong>AWS Error:</strong> {awsError ?? actionError}
+          </div>
+        )}
+
+        {isLiveVerified && awsStatus?.resource_identifiers && (
+          <div className="mt-3 grid gap-2 rounded-lg border border-emerald-500/20 bg-emerald-950/15 p-3 text-[11px] sm:grid-cols-2 lg:grid-cols-4">
+            {Object.entries(awsStatus.resource_identifiers).map(([k, v]) => (
+              <div key={k} className="truncate">
+                <span className="uppercase text-slate-400">{k.replace(/_/g, " ")}: </span>
+                <code className="text-emerald-300">{v}</code>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* Interactive Event-Driven Pipeline Launcher */}
         <div className="mt-4 rounded-lg border border-slate-800 bg-slate-950/80 p-3.5">
@@ -148,7 +245,7 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
                 Interactive Event Pipeline: SQS → Lambda → DynamoDB → SNS → S3 → CloudWatch
               </h3>
               <p className="text-[11px] text-slate-400">
-                Select an incident scenario to execute the full AWS-compatible event-driven workflow.
+                Select an allowlisted incident scenario to execute the full serverless event workflow.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -203,11 +300,12 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
           {/* Pipeline Step Timeline Output */}
           {pipelineRun && (
             <div className="mt-3 space-y-2 border-t border-slate-800 pt-3">
-              <div className="flex items-center justify-between text-[11px] text-slate-400">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
                 <span>
                   Run <code className="text-sky-300">{pipelineRun.pipeline_run_id}</code> · Incident{" "}
                   <code className="text-sky-300">{pipelineRun.incident_id}</code> · Source:{" "}
-                  <strong className="text-emerald-300">{pipelineRun.execution_source}</strong>
+                  <strong className="text-emerald-300">{pipelineRun.execution_source}</strong> · Completed:{" "}
+                  <span>{pipelineRun.completed_at}</span>
                 </span>
                 <span>Actual AWS Deployed: {pipelineRun.actual_aws_deployed ? "YES" : "NO"}</span>
               </div>
@@ -255,10 +353,43 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
         </div>
       </section>
 
-      {/* AWS Compatibility & Honesty Matrix */}
+      {/* Deployed Lambda Runtime Inspection */}
+      {lambdaStatusData && lambdaStatusData.functions.length > 0 && (
+        <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-100">
+            <Terminal className="h-4 w-4 text-sky-400" />
+            Deployed AWS Lambda Functions
+          </h3>
+          <div className="mt-2.5 grid gap-3 md:grid-cols-2">
+            {lambdaStatusData.functions.map((fn) => (
+              <div
+                key={fn.function_name}
+                className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-mono font-semibold text-sky-300">{fn.function_name}</span>
+                  <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] uppercase text-emerald-300">
+                    {fn.state}
+                  </span>
+                </div>
+                <div className="mt-1 text-[11px] text-slate-400">
+                  Runtime: <code className="text-slate-200">{fn.runtime}</code> · Arch:{" "}
+                  <code className="text-slate-200">{fn.architectures.join(", ") || "x86_64"}</code> · Memory:{" "}
+                  {fn.memory_size}MB · Timeout: {fn.timeout}s
+                </div>
+                <div className="mt-1 truncate text-[10px] text-slate-500">
+                  Handler: {fn.handler} · Updated: {fn.last_modified}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* AWS Service Implementation Matrix */}
       <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
         <h3 className="text-sm font-semibold text-slate-100">
-          AWS Service Implementation Matrix (LocalStack vs Terraform-Validated)
+          AWS Service Implementation Matrix ({isLiveVerified ? "Live AWS Serverless" : "LocalStack vs Terraform"})
         </h3>
         <div className="mt-3 overflow-x-auto">
           <table className="w-full text-left text-xs">
@@ -268,7 +399,7 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
                 <th className="py-2 pr-3">Status</th>
                 <th className="py-2 pr-3">Executed APIs / Operations</th>
                 <th className="py-2 pr-3">Terraform Spec</th>
-                <th className="py-2">Honest Scope / Limitations</th>
+                <th className="py-2">Scope &amp; Notes</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
@@ -278,7 +409,7 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
                   <td className="py-2 pr-3">
                     <span
                       className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                        svc.status === "live_localstack"
+                        svc.status === "live_aws" || svc.status === "live_localstack"
                           ? "bg-emerald-500/20 text-emerald-300"
                           : svc.status === "terraform_validated_only"
                           ? "bg-sky-500/20 text-sky-300"
@@ -308,10 +439,10 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
         <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-100">
             <FileArchive className="h-4 w-4 text-amber-400" />
-            Amazon S3 Artifacts ({s3Data?.bucket ?? "sentinel-incidents-local"})
+            Amazon S3 Artifacts ({s3Data?.bucket ?? "sentinel-incidents"})
           </h3>
           <p className="mt-1 text-[11px] text-slate-400">
-            BlockPublicAccess enabled · TLS bucket policy &amp; 90d lifecycle archived in LocalStack/Terraform.
+            BlockPublicAccess enabled · TLS bucket policy (`aws:SecureTransport`) &amp; 30d/90d lifecycle active.
           </p>
           <div className="mt-2.5 space-y-1.5">
             {(s3Data?.objects ?? []).slice(0, 8).map((obj) => (
@@ -407,6 +538,11 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
                     {String(item.incident_id)}
                   </span>
                   <span className="ml-2 text-slate-300">{String(item.service)}</span>
+                  {Boolean(item.updated_at) && (
+                    <span className="ml-2 text-[10px] text-slate-500">
+                      {String(item.updated_at)}
+                    </span>
+                  )}
                 </div>
                 <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-emerald-300">
                   {String(item.status)}
@@ -430,7 +566,7 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
               >
                 <div>
                   <div className="font-semibold text-slate-100">{al.alarm_name}</div>
-                  <div className="text-[11px] text-slate-400">{al.state_reason}</div>
+                  <div className="text-[11px] text-slate-400">{al.state_reason || al.metric_name}</div>
                 </div>
                 <span
                   className={`rounded px-2 py-0.5 text-[10px] font-bold uppercase ${
@@ -444,7 +580,7 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
               </div>
             ))}
             <div className="max-h-32 space-y-1 overflow-auto rounded border border-slate-800 bg-slate-950 p-2 font-mono text-[11px] text-slate-300">
-              {(cwData?.log_events ?? []).slice(-5).map((ev, i) => (
+              {(cwData?.log_events ?? []).slice(0, 8).map((ev, i) => (
                 <div key={i} className="truncate">
                   {ev.message}
                 </div>
@@ -462,7 +598,7 @@ export const AwsArchitectureTab: React.FC<AwsArchitectureTabProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-100">
             <ShieldCheck className="h-4 w-4 text-emerald-400" />
-            AWS IAM Least-Privilege Role Separation &amp; Policy Validation
+            AWS IAM Least-Privilege Role Separation &amp; Policy Simulation
           </h3>
           <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
             {iamData?.all_static_checks_passed ? "All Policies Validated (Zero Wildcards)" : "Policy Warning"}

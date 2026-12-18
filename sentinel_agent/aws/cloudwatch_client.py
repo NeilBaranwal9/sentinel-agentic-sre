@@ -22,7 +22,14 @@ class CloudWatchTelemetryClient:
         self._injected_logs = logs_client
         self._injected_cw = cw_client
         self._log_stream = "incident-events"
-        self._alarm_name = "sentinel-critical-incidents-alarm"
+
+    @property
+    def _alarm_name(self) -> str:
+        return self._factory.settings.aws_cw_alarm_name
+
+    @property
+    def _metric_namespace(self) -> str:
+        return self._factory.settings.aws_cw_metric_namespace
 
     @property
     def log_group(self) -> str:
@@ -62,7 +69,7 @@ class CloudWatchTelemetryClient:
             "AlarmDescription": (
                 "Triggers when Sentinel records critical or repeated service incidents."
             ),
-            "Namespace": "Sentinel/Observability",
+            "Namespace": self._metric_namespace,
             "MetricName": "CriticalIncidentCount",
             "Statistic": "Sum",
             "Period": 60,
@@ -114,7 +121,7 @@ class CloudWatchTelemetryClient:
 
         metric_value = 1.0 if severity in ("critical", "high") else 0.0
         cw.put_metric_data(
-            Namespace="Sentinel/Observability",
+            Namespace=self._metric_namespace,
             MetricData=[
                 {
                     "MetricName": "CriticalIncidentCount",
@@ -143,7 +150,7 @@ class CloudWatchTelemetryClient:
         return {
             "log_group": self.log_group,
             "log_stream": self._log_stream,
-            "metric_namespace": "Sentinel/Observability",
+            "metric_namespace": self._metric_namespace,
             "alarm_name": self._alarm_name,
             "alarm_state_updated": alarm_state,
         }
@@ -153,19 +160,49 @@ class CloudWatchTelemetryClient:
         logs = self._logs()
         cw = self._cw()
 
-        events_resp = logs.get_log_events(
-            logGroupName=self.log_group,
-            logStreamName=self._log_stream,
-            startFromHead=False,
-            limit=limit,
-        )
-        log_events = [
-            {
-                "timestamp_ms": int(ev.get("timestamp", 0)),
-                "message": str(ev.get("message", "")),
-            }
-            for ev in events_resp.get("events", [])
-        ]
+        log_events: list[dict[str, Any]] = []
+        active_stream = self._log_stream
+        if self._factory.is_live_aws:
+            # AWS Lambda writes streams prefixed by date/version inside the Lambda log group.
+            streams_resp = logs.describe_log_streams(
+                logGroupName=self.log_group,
+                orderBy="LastEventTime",
+                descending=True,
+                limit=3,
+            )
+            streams = [str(s.get("logStreamName", "")) for s in streams_resp.get("logStreams", [])]
+            if streams:
+                active_stream = streams[0]
+                for sname in streams:
+                    ev_resp = logs.get_log_events(
+                        logGroupName=self.log_group,
+                        logStreamName=sname,
+                        startFromHead=False,
+                        limit=max(5, limit // len(streams)),
+                    )
+                    for ev in ev_resp.get("events", []):
+                        log_events.append(
+                            {
+                                "timestamp_ms": int(ev.get("timestamp", 0)),
+                                "message": str(ev.get("message", "")).strip(),
+                            }
+                        )
+                log_events.sort(key=lambda e: int(e["timestamp_ms"]), reverse=True)
+                log_events = log_events[:limit]
+        else:
+            events_resp = logs.get_log_events(
+                logGroupName=self.log_group,
+                logStreamName=self._log_stream,
+                startFromHead=False,
+                limit=limit,
+            )
+            log_events = [
+                {
+                    "timestamp_ms": int(ev.get("timestamp", 0)),
+                    "message": str(ev.get("message", "")),
+                }
+                for ev in events_resp.get("events", [])
+            ]
 
         alarms_resp = cw.describe_alarms(AlarmNames=[self._alarm_name])
         alarms = [
@@ -179,7 +216,7 @@ class CloudWatchTelemetryClient:
             for al in alarms_resp.get("MetricAlarms", [])
         ]
 
-        metrics_resp = cw.list_metrics(Namespace="Sentinel/Observability")
+        metrics_resp = cw.list_metrics(Namespace=self._metric_namespace)
         metrics = [
             {
                 "metric_name": str(m.get("MetricName", "")),
@@ -191,13 +228,16 @@ class CloudWatchTelemetryClient:
 
         return {
             "log_group": self.log_group,
-            "log_stream": self._log_stream,
+            "log_stream": active_stream,
             "log_events": log_events,
             "alarms": alarms,
             "metrics": metrics,
             "localstack_note": (
-                "PutLogEvents, PutMetricData, PutMetricAlarm, DescribeAlarms, and SetAlarmState "
-                "execute natively in LocalStack Community; background metric-math alarm evaluation "
-                "requires explicit threshold sync or real AWS CloudWatch."
+                "Streaming live AWS CloudWatch Logs, Custom Metrics, and Alarms."
+                if self._factory.is_live_aws
+                else (
+                    "PutLogEvents, PutMetricData, PutMetricAlarm, DescribeAlarms & SetAlarmState "
+                    "execute in LocalStack CE; background metric evaluation requires AWS CW."
+                )
             ),
         }

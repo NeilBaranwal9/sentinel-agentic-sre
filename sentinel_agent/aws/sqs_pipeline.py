@@ -143,30 +143,40 @@ class SQSIncidentPipeline:
     ) -> dict[str, Any]:
         """Demonstrate visibility timeout reset & automatic DLQ redrive after failed retries."""
         sqs = self._sqs()
-        isolated_dlq_name = f"{self.dlq_name}-demo"
-        isolated_main_name = f"{self.queue_name}-dlq-demo"
+        if self._factory.is_live_aws:
+            # In live AWS, reuse Terraform-provisioned retry probe queue & main DLQ.
+            isolated_main_name = self._factory.settings.aws_sqs_dlq_probe_queue_name
+            isolated_dlq_name = self.dlq_name
+            main_url = str(sqs.get_queue_url(QueueName=isolated_main_name)["QueueUrl"])
+            dlq_url = str(sqs.get_queue_url(QueueName=isolated_dlq_name)["QueueUrl"])
+        else:
+            isolated_dlq_name = f"{self.dlq_name}-demo"
+            isolated_main_name = f"{self.queue_name}-dlq-demo"
 
-        dlq_url = str(sqs.create_queue(QueueName=isolated_dlq_name)["QueueUrl"])
-        dlq_arn = str(
-            sqs.get_queue_attributes(QueueUrl=dlq_url, AttributeNames=["QueueArn"])["Attributes"][
-                "QueueArn"
-            ]
-        )
-        redrive = json.dumps({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": str(max_attempts)})
-        main_url = str(
-            sqs.create_queue(
-                QueueName=isolated_main_name,
-                Attributes={"VisibilityTimeout": "5", "RedrivePolicy": redrive},
-            )["QueueUrl"]
-        )
+            dlq_url = str(sqs.create_queue(QueueName=isolated_dlq_name)["QueueUrl"])
+            dlq_arn = str(
+                sqs.get_queue_attributes(QueueUrl=dlq_url, AttributeNames=["QueueArn"])[
+                    "Attributes"
+                ]["QueueArn"]
+            )
+            redrive = json.dumps(
+                {"deadLetterTargetArn": dlq_arn, "maxReceiveCount": str(max_attempts)}
+            )
+            main_url = str(
+                sqs.create_queue(
+                    QueueName=isolated_main_name,
+                    Attributes={"VisibilityTimeout": "5", "RedrivePolicy": redrive},
+                )["QueueUrl"]
+            )
 
         sent = sqs.send_message(QueueUrl=main_url, MessageBody=json.dumps(payload))
+        sent_id = str(sent.get("MessageId", ""))
         attempts = 0
         for _ in range(max_attempts):
             res = sqs.receive_message(
                 QueueUrl=main_url,
                 MaxNumberOfMessages=1,
-                WaitTimeSeconds=1,
+                WaitTimeSeconds=2 if self._factory.is_live_aws else 1,
                 AttributeNames=["ApproximateReceiveCount"],
             )
             msgs = res.get("Messages", [])
@@ -179,13 +189,17 @@ class SQSIncidentPipeline:
                 VisibilityTimeout=0,
             )
 
-        # Final receive poll forces redrive evaluation into DLQ
-        sqs.receive_message(QueueUrl=main_url, MaxNumberOfMessages=1, WaitTimeSeconds=1)
+        # Final receive poll triggers redrive evaluation into DLQ
+        sqs.receive_message(
+            QueueUrl=main_url,
+            MaxNumberOfMessages=1,
+            WaitTimeSeconds=2 if self._factory.is_live_aws else 1,
+        )
 
         dlq_res = sqs.receive_message(
             QueueUrl=dlq_url,
             MaxNumberOfMessages=5,
-            WaitTimeSeconds=1,
+            WaitTimeSeconds=2 if self._factory.is_live_aws else 1,
             AttributeNames=["ApproximateReceiveCount"],
         )
         dlq_msgs = dlq_res.get("Messages", [])
@@ -195,7 +209,7 @@ class SQSIncidentPipeline:
         return {
             "source_queue": isolated_main_name,
             "dlq_name": isolated_dlq_name,
-            "published_message_id": str(sent.get("MessageId", "")),
+            "published_message_id": sent_id,
             "delivery_attempts": attempts,
             "moved_to_dlq": len(dlq_msgs) > 0,
             "dlq_message_count": len(dlq_msgs),
@@ -205,27 +219,41 @@ class SQSIncidentPipeline:
         """Read approximate queue depths and redrive metadata."""
         sqs = self._sqs()
         result: dict[str, Any] = {}
-        for label, qname in (("main", self.queue_name), ("dlq", self.dlq_name)):
-            url = str(sqs.get_queue_url(QueueName=qname)["QueueUrl"])
-            attrs = sqs.get_queue_attributes(
-                QueueUrl=url,
-                AttributeNames=[
-                    "QueueArn",
-                    "ApproximateNumberOfMessages",
-                    "ApproximateNumberOfMessagesNotVisible",
-                    "ApproximateNumberOfMessagesDelayed",
-                    "VisibilityTimeout",
-                    "RedrivePolicy",
-                ],
-            ).get("Attributes", {})
-            result[label] = {
-                "queue_name": qname,
-                "queue_url": url,
-                "queue_arn": attrs.get("QueueArn", ""),
-                "messages_available": int(attrs.get("ApproximateNumberOfMessages", 0)),
-                "messages_in_flight": int(attrs.get("ApproximateNumberOfMessagesNotVisible", 0)),
-                "messages_delayed": int(attrs.get("ApproximateNumberOfMessagesDelayed", 0)),
-                "visibility_timeout": int(attrs.get("VisibilityTimeout", 0)),
-                "redrive_policy": attrs.get("RedrivePolicy", ""),
-            }
+        targets: list[tuple[str, str]] = [("main", self.queue_name), ("dlq", self.dlq_name)]
+        if self._factory.is_live_aws:
+            targets.extend(
+                [
+                    ("dlq_probe", self._factory.settings.aws_sqs_dlq_probe_queue_name),
+                    ("sns_archive", self._factory.settings.aws_sqs_alerts_archive_queue_name),
+                ]
+            )
+        for label, qname in targets:
+            try:
+                url = str(sqs.get_queue_url(QueueName=qname)["QueueUrl"])
+                attrs = sqs.get_queue_attributes(
+                    QueueUrl=url,
+                    AttributeNames=[
+                        "QueueArn",
+                        "ApproximateNumberOfMessages",
+                        "ApproximateNumberOfMessagesNotVisible",
+                        "ApproximateNumberOfMessagesDelayed",
+                        "VisibilityTimeout",
+                        "RedrivePolicy",
+                    ],
+                ).get("Attributes", {})
+                result[label] = {
+                    "queue_name": qname,
+                    "queue_url": url,
+                    "queue_arn": attrs.get("QueueArn", ""),
+                    "messages_available": int(attrs.get("ApproximateNumberOfMessages", 0)),
+                    "messages_in_flight": int(
+                        attrs.get("ApproximateNumberOfMessagesNotVisible", 0)
+                    ),
+                    "messages_delayed": int(attrs.get("ApproximateNumberOfMessagesDelayed", 0)),
+                    "visibility_timeout": int(attrs.get("VisibilityTimeout", 0)),
+                    "redrive_policy": attrs.get("RedrivePolicy", ""),
+                }
+            except Exception:
+                if label in ("main", "dlq"):
+                    raise
         return result

@@ -13,10 +13,14 @@ venv/
 htmlcov/
 coverage.xml
 
-# Node / Frontend
+# Node / Frontend / Cloudflare Wrangler
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+frontend/.wrangler/
+.wrangler/
+.dev.vars
+.dev.vars.*
 
 # Local secrets & keys (NEVER commit)
 .env
@@ -42,13 +46,14 @@ evals/results/*.md
 !evals/results/benchmark_history.json
 
 # Terraform
-infra/terraform/.terraform/
-infra/terraform/*.tfstate
-infra/terraform/*.tfstate.*
-infra/terraform/*.tfvars
+**/.terraform/
+**/*.tfstate
+**/*.tfstate.*
+**/*.tfvars
 !infra/terraform/terraform.tfvars.example
-infra/terraform/.terraform.lock.hcl
-infra/terraform/tfplan
+!infra/terraform/live-demo/terraform.tfvars.example
+**/.terraform.lock.hcl
+**/tfplan
 
 # OS / IDE
 .DS_Store

@@ -172,3 +172,23 @@ class S3ArtifactStore:
             "bucket_policy": json.loads(policy_raw) if isinstance(policy_raw, str) else policy_raw,
             "lifecycle_rules": lifecycle_rules,
         }
+
+    def head_bucket(self) -> dict[str, Any]:
+        """Verify live S3 bucket accessibility via HeadBucket without mutating bucket state."""
+        self._s3().head_bucket(Bucket=self.bucket)
+        return {"bucket": self.bucket, "accessible": True}
+
+    def head_object(self, key: str) -> dict[str, Any] | None:
+        """Return object metadata if key exists in S3, or None if not found."""
+        try:
+            resp = self._s3().head_object(Bucket=self.bucket, Key=key)
+            return {
+                "bucket": self.bucket,
+                "key": key,
+                "s3_uri": f"s3://{self.bucket}/{key}",
+                "etag": str(resp.get("ETag", "")).strip('"'),
+                "size_bytes": int(resp.get("ContentLength", 0)),
+                "content_type": str(resp.get("ContentType", "application/json")),
+            }
+        except ClientError:
+            return None

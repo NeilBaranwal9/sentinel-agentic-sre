@@ -31,6 +31,7 @@ import type {
   AWSDynamoDBResponse,
   AWSIAMResponse,
   AWSLambdaInvokeResponse,
+  AWSLambdaStatusResponse,
   AWSPipelineRunResponse,
   AWSS3ObjectsResponse,
   AWSSNSStatusResponse,
@@ -55,13 +56,33 @@ import type {
 } from "../types/api";
 
 const API_BASE = ((import.meta.env.VITE_API_BASE as string | undefined) ?? "").replace(/\/+$/, "");
+const AWS_LIVE_ENABLED =
+  String(import.meta.env.VITE_AWS_LIVE ?? "").toLowerCase() === "true";
 const FORCE_STATIC_DEMO =
   String(import.meta.env.VITE_STATIC_DEMO ?? "").toLowerCase() === "true";
+const AWS_API_PREFIX = AWS_LIVE_ENABLED ? "/api/aws" : "/api/sentinel/aws";
 
 let staticFallbackEngaged = FORCE_STATIC_DEMO;
 
 export function isStaticDemoActive(): boolean {
   return staticFallbackEngaged;
+}
+
+export function isAwsLiveMode(): boolean {
+  return AWS_LIVE_ENABLED;
+}
+
+async function requestAwsLiveOrLocal<T>(
+  subPath: string,
+  fallback: () => T,
+  init?: RequestInit
+): Promise<T> {
+  const path = `${AWS_API_PREFIX}${subPath}`;
+  if (AWS_LIVE_ENABLED) {
+    // Strictly never fall back to LocalStack or static fixtures in LIVE AWS mode.
+    return requestJson<T>(path, init);
+  }
+  return requestWithStaticFallback<T>(path, fallback, init);
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -392,18 +413,15 @@ export const sentinelApi = {
     );
   },
 
-  // --- Zero-Cost LocalStack AWS Integration APIs ---
+  // --- Live AWS & LocalStack Integration APIs ---
 
   getAwsStatus(): Promise<AWSStatusResponse> {
-    return requestWithStaticFallback<AWSStatusResponse>(
-      "/api/sentinel/aws/status",
-      () => STATIC_AWS_STATUS
-    );
+    return requestAwsLiveOrLocal<AWSStatusResponse>("/status", () => STATIC_AWS_STATUS);
   },
 
   runAwsPipeline(scenarioId: string): Promise<AWSPipelineRunResponse> {
-    return requestWithStaticFallback<AWSPipelineRunResponse>(
-      "/api/sentinel/aws/pipeline/run",
+    return requestAwsLiveOrLocal<AWSPipelineRunResponse>(
+      "/pipeline/run",
       () => simulateStaticAwsPipeline(scenarioId),
       { method: "POST", body: JSON.stringify({ scenario_id: scenarioId }) }
     );
@@ -411,40 +429,31 @@ export const sentinelApi = {
 
   getAwsS3Objects(prefix = ""): Promise<AWSS3ObjectsResponse> {
     const qs = prefix ? `?prefix=${encodeURIComponent(prefix)}` : "";
-    return requestWithStaticFallback<AWSS3ObjectsResponse>(
-      `/api/sentinel/aws/s3/objects${qs}`,
-      () => STATIC_S3_OBJECTS
-    );
+    return requestAwsLiveOrLocal<AWSS3ObjectsResponse>(`/s3/objects${qs}`, () => STATIC_S3_OBJECTS);
   },
 
   getAwsS3Object(key: string): Promise<{ key: string; content: string; content_type: string }> {
-    return requestWithStaticFallback(
-      `/api/sentinel/aws/s3/object?key=${encodeURIComponent(key)}`,
-      () => ({
-        key,
-        content_type: "application/json",
-        content: JSON.stringify(
-          {
-            key,
-            note: "Cloudflare Pages static demo snapshot — run docker compose up locally to view live LocalStack S3 object payloads.",
-          },
-          null,
-          2
-        ),
-      })
-    );
+    return requestAwsLiveOrLocal(`/s3/object?key=${encodeURIComponent(key)}`, () => ({
+      key,
+      content_type: "application/json",
+      content: JSON.stringify(
+        {
+          key,
+          note: "Static demo snapshot — live AWS or LocalStack stores actual S3 object payloads.",
+        },
+        null,
+        2
+      ),
+    }));
   },
 
   getAwsSqsStatus(): Promise<AWSSQSStatusResponse> {
-    return requestWithStaticFallback<AWSSQSStatusResponse>(
-      "/api/sentinel/aws/sqs/status",
-      () => STATIC_SQS_STATUS
-    );
+    return requestAwsLiveOrLocal<AWSSQSStatusResponse>("/sqs/status", () => STATIC_SQS_STATUS);
   },
 
   simulateAwsDlq(): Promise<AWSDlqSimResponse> {
-    return requestWithStaticFallback<AWSDlqSimResponse>(
-      "/api/sentinel/aws/sqs/simulate-dlq",
+    return requestAwsLiveOrLocal<AWSDlqSimResponse>(
+      "/sqs/simulate-dlq",
       () => ({
         mode: "static_demo",
         source_queue: "sentinel-incident-queue-dlq-demo",
@@ -459,15 +468,31 @@ export const sentinelApi = {
   },
 
   getAwsSnsStatus(): Promise<AWSSNSStatusResponse> {
-    return requestWithStaticFallback<AWSSNSStatusResponse>(
-      "/api/sentinel/aws/sns/status",
-      () => STATIC_SNS_STATUS
-    );
+    return requestAwsLiveOrLocal<AWSSNSStatusResponse>("/sns/status", () => STATIC_SNS_STATUS);
+  },
+
+  getAwsLambdaStatus(): Promise<AWSLambdaStatusResponse> {
+    return requestAwsLiveOrLocal<AWSLambdaStatusResponse>("/lambda/status", () => ({
+      mode: "static_demo",
+      functions: [
+        {
+          function_name: "sentinel-incident-normalizer",
+          function_arn: "arn:aws:lambda:us-east-1:000000000000:function:sentinel-incident-normalizer",
+          runtime: "python3.12",
+          handler: "lambda_normalizer.handler",
+          state: "Active",
+          memory_size: 128,
+          timeout: 15,
+          last_modified: "2026-12-08T00:00:00Z",
+          architectures: ["x86_64"],
+        },
+      ],
+    }));
   },
 
   invokeAwsLambda(scenarioId: string, forceError = false): Promise<AWSLambdaInvokeResponse> {
-    return requestWithStaticFallback<AWSLambdaInvokeResponse>(
-      "/api/sentinel/aws/lambda/invoke",
+    return requestAwsLiveOrLocal<AWSLambdaInvokeResponse>(
+      "/lambda/invoke",
       () => simulateStaticLambdaInvoke(scenarioId, forceError),
       { method: "POST", body: JSON.stringify({ scenario_id: scenarioId, force_error: forceError }) }
     );
@@ -475,22 +500,19 @@ export const sentinelApi = {
 
   getAwsDynamoDb(service = ""): Promise<AWSDynamoDBResponse> {
     const qs = service ? `?service=${encodeURIComponent(service)}` : "";
-    return requestWithStaticFallback<AWSDynamoDBResponse>(
-      `/api/sentinel/aws/dynamodb/incidents${qs}`,
+    return requestAwsLiveOrLocal<AWSDynamoDBResponse>(
+      `/dynamodb/incidents${qs}`,
       () => STATIC_DYNAMODB
     );
   },
 
   getAwsIamPolicies(): Promise<AWSIAMResponse> {
-    return requestWithStaticFallback<AWSIAMResponse>(
-      "/api/sentinel/aws/iam/policies",
-      () => STATIC_IAM
-    );
+    return requestAwsLiveOrLocal<AWSIAMResponse>("/iam/policies", () => STATIC_IAM);
   },
 
   getAwsCloudWatch(): Promise<AWSCloudWatchResponse> {
-    return requestWithStaticFallback<AWSCloudWatchResponse>(
-      "/api/sentinel/aws/cloudwatch/telemetry",
+    return requestAwsLiveOrLocal<AWSCloudWatchResponse>(
+      "/cloudwatch/telemetry",
       () => STATIC_CLOUDWATCH
     );
   },

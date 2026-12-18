@@ -15,6 +15,7 @@ def build_least_privilege_role_specs(
     dynamodb_table_name: str,
     region: str = "us-east-1",
     account_id: str = "000000000000",
+    role_prefix: str = "sentinel",
 ) -> list[dict[str, Any]]:
     """Return strict role-separated IAM specifications for Sentinel workloads."""
     ecs_trust = {
@@ -33,7 +34,7 @@ def build_least_privilege_role_specs(
 
     return [
         {
-            "role_name": "sentinel-investigation-role",
+            "role_name": f"{role_prefix}-investigation-role",
             "duty": "Telemetry Investigation (Read-Only)",
             "description": (
                 "Read-only telemetry and metadata access; cannot modify S3 or mutate infra."
@@ -77,7 +78,7 @@ def build_least_privilege_role_specs(
             "expected_deny": ["s3:DeleteBucket", "iam:CreateUser"],
         },
         {
-            "role_name": "sentinel-storage-role",
+            "role_name": f"{role_prefix}-storage-role",
             "duty": "Artifact & Postmortem Storage",
             "description": (
                 "Scoped S3 artifact read/write on Sentinel prefix; denies destructive bucket ops."
@@ -108,7 +109,7 @@ def build_least_privilege_role_specs(
             "expected_deny": ["s3:DeleteBucket", "iam:CreateRole"],
         },
         {
-            "role_name": "sentinel-remediation-role",
+            "role_name": f"{role_prefix}-remediation-role",
             "duty": "Approval-Gated Service Rollout",
             "description": (
                 "Scoped service rollout permissions only; explicitly denies IAM escalation."
@@ -274,6 +275,74 @@ class IAMPermissionManager:
                 "LocalStack Community validates role creation, inline policies, and "
                 "simulate_principal_policy statically/via API; runtime ENFORCE_IAM=1 requires "
                 "LocalStack Pro or real AWS IAM."
+            ),
+            "roles": role_results,
+        }
+
+    def audit_live_roles(
+        self,
+        *,
+        sqs_queue_arn: str,
+        account_id: str,
+    ) -> dict[str, Any]:
+        """Read Terraform-managed live IAM roles & evaluate real AWS iam:SimulatePrincipalPolicy."""
+        iam = self._iam()
+        specs = build_least_privilege_role_specs(
+            s3_bucket=self._factory.settings.aws_s3_bucket,
+            sqs_queue_arn=sqs_queue_arn,
+            dynamodb_table_name=self._factory.settings.aws_dynamodb_table_name,
+            region=self._factory.settings.aws_region,
+            account_id=account_id,
+            role_prefix=self._factory.settings.aws_iam_role_prefix,
+        )
+
+        role_results: list[dict[str, Any]] = []
+        all_static_valid = True
+        for spec in specs:
+            rname = str(spec["role_name"])
+            policy_name = str(spec["inline_policy_name"])
+            role_arn = str(iam.get_role(RoleName=rname)["Role"]["Arn"])
+            raw_policy = iam.get_role_policy(RoleName=rname, PolicyName=policy_name)[
+                "PolicyDocument"
+            ]
+            policy_doc: dict[str, Any] = (
+                json.loads(raw_policy) if isinstance(raw_policy, str) else dict(raw_policy)
+            )
+            static_check = validate_iam_policy_least_privilege(policy_doc)
+            if not static_check["valid"]:
+                all_static_valid = False
+
+            all_actions = list(spec["expected_allow"]) + list(spec["expected_deny"])
+            resource_target = self._simulation_target_resource(spec, policy_doc)
+            sim = iam.simulate_principal_policy(
+                PolicySourceArn=role_arn,
+                ActionNames=all_actions,
+                ResourceArns=[resource_target],
+            )
+            sim_results = [
+                {
+                    "action": str(ev.get("EvalActionName", "")),
+                    "decision": str(ev.get("EvalDecision", "")),
+                }
+                for ev in sim.get("EvaluationResults", [])
+            ]
+            role_results.append(
+                {
+                    "role_name": rname,
+                    "role_arn": role_arn,
+                    "duty": spec["duty"],
+                    "description": spec["description"],
+                    "static_validation": static_check,
+                    "policy_document": policy_doc,
+                    "simulation_checks": sim_results,
+                }
+            )
+
+        return {
+            "all_static_checks_passed": all_static_valid,
+            "iam_enforcement_note": (
+                "Verified read-only against live AWS IAM via iam:GetRole, iam:GetRolePolicy, "
+                "and real iam:SimulatePrincipalPolicy."
             ),
             "roles": role_results,
         }

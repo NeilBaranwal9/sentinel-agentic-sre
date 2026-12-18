@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import UTC, datetime
 from typing import Any
 
@@ -17,13 +18,8 @@ SEVERITY_BY_CATEGORY = {
 }
 
 
-def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
-    """AWS Lambda entrypoint normalizing heterogeneous Sentinel failure events.
-
-    Supports Alertmanager webhooks, CI/test-runner regressions, and SQS/SNS wrapped
-    records. Fails explicitly with ValueError when event contains `force_error=true`
-    so callers and dead-letter pipelines can test Lambda error handling paths.
-    """
+def normalize_event(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
+    """Validate and normalize Sentinel failure/alert event dict."""
     if not isinstance(event, dict):
         raise ValueError("Lambda event payload must be a JSON object.")
     if event.get("force_error"):
@@ -66,9 +62,14 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     payload_sha256 = hashlib.sha256(digest_input).hexdigest()
 
     request_id = getattr(context, "aws_request_id", "local-invoke")
-    function_name = getattr(context, "function_name", "sentinel-incident-normalizer")
+    function_name = getattr(
+        context,
+        "function_name",
+        os.getenv("AWS_LAMBDA_FUNCTION_NAME", "sentinel-incident-normalizer"),
+    )
+    exec_env = os.getenv("AWS_EXECUTION_ENV", "").strip() or "localstack-lambda-python3.12"
 
-    normalized = {
+    return {
         "normalized_incident_id": incident_id,
         "service": service,
         "alert_name": alert_name,
@@ -83,8 +84,18 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         "normalized_at": datetime.now(UTC).isoformat(),
         "lambda_function": function_name,
         "aws_request_id": request_id,
-        "execution_environment": "localstack-lambda-python3.12",
+        "execution_environment": exec_env,
     }
+
+
+def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    """AWS Lambda entrypoint normalizing heterogeneous Sentinel failure events.
+
+    Supports Alertmanager webhooks, CI/test-runner regressions, and SQS/SNS wrapped
+    records. Fails explicitly with ValueError when event contains `force_error=true`
+    so callers and dead-letter pipelines can test Lambda error handling paths.
+    """
+    normalized = normalize_event(event, context)
     return {
         "statusCode": 200,
         "ok": True,

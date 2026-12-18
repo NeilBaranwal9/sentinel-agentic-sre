@@ -1,0 +1,7 @@
+name = "sentinel-agentic-sre"
+compatibility_date = "2026-12-01"
+pages_build_output_dir = "dist"
+
+[vars]
+AWS_REGION = "us-east-1"
+RATE_LIMIT_PER_MIN = "45"

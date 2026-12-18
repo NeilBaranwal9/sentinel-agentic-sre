@@ -8,8 +8,9 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.6-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Docker](https://img.shields.io/badge/Docker-16%20Services%20%7C%205%20Minimal-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
 [![LocalStack](https://img.shields.io/badge/LocalStack%20CE-4.4.0%20%28%240%29-4B32C3)](docs/deployment/AWS_INTEGRATION_GUIDE.md)
-[![Terraform](https://img.shields.io/badge/Terraform-Validated%20%28Not%20Applied%29-7B42BC?logo=terraform&logoColor=white)](infra/terraform/)
-[![Cloudflare Pages](https://img.shields.io/badge/Cloudflare%20Pages-Free%20Static%20Demo-F38020?logo=cloudflare&logoColor=white)](docs/deployment/CLOUDFLARE_PAGES_DEPLOYMENT.md)
+[![Terraform](https://img.shields.io/badge/Terraform-Live%20Demo%20%2B%20ECS%20Validated-7B42BC?logo=terraform&logoColor=white)](infra/terraform/live-demo/)
+[![Cloudflare Pages](https://img.shields.io/badge/Cloudflare%20Pages-Live%20AWS%20SigV4%20Demo-F38020?logo=cloudflare&logoColor=white)](docs/deployment/CLOUDFLARE_PAGES_DEPLOYMENT.md)
+[![CI](https://github.com/NeilBaranwal/sentinel/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 **Read-only telemetry investigation. Isolated Git worktree remediation. Zero-cost LocalStack AWS pipeline. Human-gated execution.**
@@ -394,13 +395,14 @@ All runtime settings are templated with non-secret defaults in [.env.example](.e
 
 ---
 
-## ☁️ Zero-Cost AWS & LocalStack Architecture
+## ☁️ AWS Live Serverless Demo & LocalStack Architecture
 
-Sentinel demonstrates real AWS engineering workflows (`boto3` clients, event-driven serverless pipelines, least-privilege IAM, and validated Terraform IaC) at **$0.00 cloud spend** (`Actual AWS Cloud Deployment Verified: NO`):
+Sentinel supports both a **$0/month Live AWS Serverless Demo** (`infra/terraform/live-demo/`) and a **LocalStack CE** emulation mode for the full 16-service ECS/RDS blueprint (`infra/terraform/`):
 
-- **`LOCAL AWS EMULATION — NO AWS RESOURCES DEPLOYED`:** [sentinel_agent/aws/](sentinel_agent/aws/) drives real `boto3` operations against `localstack/localstack:4.4.0` (Amazon S3, SQS + DLQ, SNS fan-out, Python 3.12 AWS Lambda, DynamoDB + GSI, IAM `SimulatePrincipalPolicy`, and CloudWatch Logs/Metrics/Alarms), guarded by `AWS_ZERO_COST_LOCAL_ONLY=true`.
-- **`TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED`:** [infra/terraform/](infra/terraform/) defines encrypted VPC/ECS/RDS/ALB/S3/KMS plus event-driven SQS+DLQ, SNS, DynamoDB, Lambda ([events_and_serverless.tf](infra/terraform/events_and_serverless.tf)), IAM roles, and CloudWatch alarms — verified solely with `terraform fmt -check -recursive`, `terraform validate`, and [test_terraform_security.py](tests/security/test_terraform_security.py). **`terraform apply` is intentionally never executed.**
-- **Cloudflare Pages Free Static Portfolio:** Deploy [frontend/](frontend/) with `VITE_STATIC_DEMO=true` at **$0** using [CLOUDFLARE_PAGES_DEPLOYMENT.md](docs/deployment/CLOUDFLARE_PAGES_DEPLOYMENT.md).
+- **`LIVE AWS SERVERLESS DEMO` (`infra/terraform/live-demo/`):** Deployed on AWS Free Tier (`$0.00/mo` with a `$1.00` AWS Budgets guardrail): 2× Python 3.12 ARM64 Lambdas, `AWS_IAM` Function URL fronted by the Cloudflare Pages SigV4 proxy ([`[[path]].ts`](frontend/functions/api/aws/[[path]].ts)), DynamoDB `PAY_PER_REQUEST`, SQS + DLQ, SNS, SSE-S3, and 7-day CloudWatch Logs.
+- **`LOCAL AWS EMULATION` (`AWS_ZERO_COST_LOCAL_ONLY=true`):** [sentinel_agent/aws/](sentinel_agent/aws/) drives `boto3` operations against `localstack/localstack:4.4.0` for local Compose development.
+- **`FULL ECS BLUEPRINT` (`infra/terraform/`):** Production-aligned VPC/ECS/RDS/ALB/S3/KMS IaC — verified via `terraform fmt -check -recursive`, `terraform validate`, and [test_terraform_security.py](tests/security/test_terraform_security.py) without provisioning paid NAT/ALB/RDS/Fargate resources.
+- **Cloudflare Pages Live / Static Demo:** Deploy [frontend/](frontend/) at **$0** using [CLOUDFLARE_PAGES_DEPLOYMENT.md](docs/deployment/CLOUDFLARE_PAGES_DEPLOYMENT.md).
 
 **Documentation Index:**
 - [AWS Architecture & Trust Boundaries](docs/architecture/AWS_ARCHITECTURE.md) · [AWS Integration & LocalStack Guide](docs/deployment/AWS_INTEGRATION_GUIDE.md) · [Honest AWS Test Report](docs/deployment/AWS_INTEGRATION_TEST_REPORT.md)
@@ -415,12 +417,13 @@ See [SECURITY.md](SECURITY.md) for security invariants, `DEMO_MODE` fail-closed 
 | Capability | Status | Observed Verification | Notes |
 | --- | --- | --- | --- |
 | **Core Telemetry, MCP, ReAct Agent, HITL** | Implemented & Verified | `67/67` unit/contract/security/load tests (`86.16%` cov), `8/8` eval gates | Runs offline via `mock_replay`; Ollama tested locally |
-| **Zero-Cost AWS (`boto3` + LocalStack CE)** | Emulated & Verified | `10/10` live Compose+LocalStack+E2E tests; `5`-container minimal probes | **Actual AWS Cloud Deployment Verified: NO** |
+| **Live AWS Serverless (`infra/terraform/live-demo/`)** | Deployed & Verified | `terraform apply`, `AWS_IAM` Function URL, DynamoDB, SQS+DLQ, SNS, S3, CloudWatch | `$0.00/mo` Free Tier + `$1.00` Budget |
+| **Zero-Cost AWS (`boto3` + LocalStack CE)** | Emulated & Verified | `10/10` live Compose+LocalStack+E2E tests; `5`-container minimal probes | Runs locally at `$0` via `AWS_ZERO_COST_LOCAL_ONLY=true` |
 | **Worktree Remediation Engine (Py + TS)** | Implemented & Verified | Disposable Git clone + isolated pytest/Node test validation | Hash-verified before approval |
 | **GitHub Draft PR, Slack & PagerDuty** | Implemented & Mock-Tested | Local bare Git repo + `respx` REST mock & HMAC signature checks | Live webhooks require optional external tokens |
 | **Remediation Executor (`:8104`) & `DEMO_MODE`** | Implemented & Verified | Tamper/replay/expired/bypass tests + Nginx `403` + `401` fail-closed | Defaults to safe `EXECUTOR_DRY_RUN=true` |
 | **Postmortems & Benchmarks** | Implemented & Verified | Markdown + PDF 1.4 exports; `8/8` eval gates (`302.9 ms` p95); `10`-scenario bench | External LLMs marked `NOT_RUN` unless enabled |
-| **AWS Terraform IaC (`infra/terraform/`)** | Implemented & Validated | `terraform:1.9.8` `fmt`/`validate` + `test_terraform_security.py` passed | `terraform apply` intentionally withheld |
+| **Full ECS Blueprint (`infra/terraform/`)** | Implemented & Validated | `terraform:1.9.8` `fmt`/`validate` + `test_terraform_security.py` passed | `terraform apply` intentionally withheld |
 | **7-Tab React Dashboard + Static Mode** | Implemented & Verified | `tsc --noEmit`, `3/3` Vitest files, `VITE_STATIC_DEMO=true` build (`0` secrets) | Cloudflare Pages Free ready |
 
 ---

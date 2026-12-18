@@ -53,15 +53,31 @@ class DynamoDBIncidentStore:
         from botocore.config import Config
 
         endpoint = self._factory.validate_zero_cost_guardrail()
-        res = boto3.resource(
-            "dynamodb",
-            endpoint_url=endpoint,
-            region_name=self._factory.settings.aws_region,
-            aws_access_key_id=self._factory.settings.aws_access_key_id or "test",
-            aws_secret_access_key=self._factory.settings.aws_secret_access_key or "test",
-            config=Config(connect_timeout=3, read_timeout=15),
-        )
+        res_kwargs: dict[str, Any] = {
+            "region_name": self._factory.settings.aws_region,
+            "config": Config(connect_timeout=4, read_timeout=20),
+        }
+        if endpoint:
+            res_kwargs["endpoint_url"] = endpoint
+        key_id = self._factory.settings.aws_access_key_id.strip()
+        secret = self._factory.settings.aws_secret_access_key.strip()
+        if not self._factory.is_live_aws or (
+            key_id and secret and key_id != "test" and secret != "test"
+        ):
+            res_kwargs["aws_access_key_id"] = key_id or "test"
+            res_kwargs["aws_secret_access_key"] = secret or "test"
+        res = boto3.resource("dynamodb", **res_kwargs)
         return res.Table(self.table_name)
+
+    def describe_live_table(self) -> dict[str, Any]:
+        """Verify live DynamoDB table status and ARN without mutating infrastructure."""
+        desc = self._ddb_client().describe_table(TableName=self.table_name)["Table"]
+        return {
+            "table_name": self.table_name,
+            "status": str(desc.get("TableStatus", "UNKNOWN")),
+            "table_arn": str(desc.get("TableArn", "")),
+            "item_count": int(desc.get("ItemCount", 0)),
+        }
 
     def ensure_table(self) -> dict[str, Any]:
         """Create sentinel-incidents DynamoDB table with service GSI if missing."""

@@ -86,6 +86,11 @@ class LambdaNormalizerManager:
 
     def deploy_function(self, *, force_update: bool = False) -> dict[str, Any]:
         """Idempotently ensure the Python 3.12 incident normalizer Lambda exists and is Active."""
+        if self._factory.is_live_aws:
+            raise RuntimeError(
+                "Runtime Lambda deployment is disabled when AWS_PROVIDER=live; "
+                "manage Lambda via Terraform."
+            )
         lam = self._lambda()
         role_arn = self._ensure_execution_role_arn()
 
@@ -156,4 +161,20 @@ class LambdaNormalizerManager:
             "status_code": int(resp.get("StatusCode", 200)),
             "function_error": str(func_error) if func_error else None,
             "payload": decoded,
+        }
+
+    def get_function_status(self, function_name: str | None = None) -> dict[str, Any]:
+        """Read Lambda function metadata without mutating deployment configuration."""
+        target = function_name or self.function_name
+        cfg = self._lambda().get_function_configuration(FunctionName=target)
+        return {
+            "function_name": str(cfg.get("FunctionName", target)),
+            "function_arn": str(cfg.get("FunctionArn", "")),
+            "runtime": str(cfg.get("Runtime", "")),
+            "handler": str(cfg.get("Handler", "")),
+            "state": str(cfg.get("State", "Active")),
+            "memory_size": int(cfg.get("MemorySize", 0)),
+            "timeout": int(cfg.get("Timeout", 0)),
+            "last_modified": str(cfg.get("LastModified", "")),
+            "architectures": list(cfg.get("Architectures", [])),
         }

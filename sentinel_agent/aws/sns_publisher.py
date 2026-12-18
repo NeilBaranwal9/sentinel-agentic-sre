@@ -85,6 +85,24 @@ class SNSNotificationPublisher:
             "subscribed_queue_arn": sqs_queue_arn,
         }
 
+    def _resolve_topic_arn(self, explicit_arn: str | None = None) -> str:
+        if explicit_arn:
+            return explicit_arn
+        configured = self._factory.settings.aws_sns_topic_arn.strip()
+        if configured:
+            return configured
+        sns = self._sns()
+        if self._factory.is_live_aws:
+            paginator = sns.get_paginator("list_topics")
+            suffix = f":{self.topic_name}"
+            for page in paginator.paginate():
+                for t in page.get("Topics", []):
+                    arn = str(t.get("TopicArn", ""))
+                    if arn.endswith(suffix):
+                        return arn
+            raise RuntimeError(f"Live SNS topic '{self.topic_name}' not found.")
+        return str(sns.create_topic(Name=self.topic_name)["TopicArn"])
+
     def publish_alert(
         self,
         *,
@@ -94,7 +112,7 @@ class SNSNotificationPublisher:
     ) -> dict[str, Any]:
         """Publish an incident notification to SNS and store an audit delivery entry."""
         sns = self._sns()
-        resolved_arn = topic_arn or str(sns.create_topic(Name=self.topic_name)["TopicArn"])
+        resolved_arn = self._resolve_topic_arn(topic_arn)
         severity = str(payload.get("severity", "warning"))
         service = str(payload.get("service", "sentinel"))
 
@@ -121,11 +139,14 @@ class SNSNotificationPublisher:
         self._recent_deliveries = self._recent_deliveries[:30]
         return delivery
 
-    def get_status(self) -> dict[str, Any]:
+    def get_status(self, recent_deliveries: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """Return topic metadata, active subscriptions, and recent notification events."""
         sns = self._sns()
-        topic_arn = str(sns.create_topic(Name=self.topic_name)["TopicArn"])
+        topic_arn = self._resolve_topic_arn()
         subs = sns.list_subscriptions_by_topic(TopicArn=topic_arn).get("Subscriptions", [])
+        merged_deliveries = (
+            recent_deliveries if recent_deliveries is not None else list(self._recent_deliveries)
+        )
         return {
             "topic_name": self.topic_name,
             "topic_arn": topic_arn,
@@ -138,5 +159,5 @@ class SNSNotificationPublisher:
                 }
                 for s in subs
             ],
-            "recent_deliveries": list(self._recent_deliveries),
+            "recent_deliveries": merged_deliveries,
         }
