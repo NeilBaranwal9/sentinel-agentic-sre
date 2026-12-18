@@ -210,47 +210,44 @@ function extractRepoFullName(repoUrl?: string): string | undefined {
   return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(normalized) ? normalized : undefined;
 }
 
-export async function analyzeCustomIncidentLocally(input: CustomIncidentInput): Promise<{
-  detail: IncidentDetailResponse;
-  proposal: RemediationProposal;
-  postmortem: PostmortemRecord;
-}> {
-  const nowIso = new Date().toISOString();
-  const suffix = sha256PureHex(`${input.service}:${input.title}:${nowIso}`).slice(0, 8);
-  const incidentId = `inc-custom-${suffix}`;
-  const injectionMatches = detectPromptInjection(input.logsOrTrace);
-  const classification = classifyLogsDeterministically(input.logsOrTrace);
-  const targetFile = (input.filePath || "").trim() || "runtime-logs";
-  const repoFullName = extractRepoFullName(input.repoUrl);
-  const { unifiedDiff, patchedContent } = buildContextualDiff(
-    targetFile,
-    input.fileContent || "",
-    classification.rule,
-  );
-  const regressionTest = buildRegressionTestSkeleton(
-    targetFile,
-    input.service,
-    classification.category,
-    incidentId,
-  );
-  const proposalHash = await computeSha256Hex(
-    JSON.stringify({
-      incidentId,
-      targetFile,
-      unifiedDiff,
-      patchedContent,
-      testPath: regressionTest.relativePath,
-    }),
-  );
-  const firstLine = input.logsOrTrace.split(/\r?\n/).find((l) => l.trim()) || input.title;
-  const repoLabel = (input.repoUrl || "").trim() || "custom-workspace";
-  const explanation = `Matched ${classification.category} signals in submitted trace (${firstLine.slice(0, 180)}). Target file: ${targetFile}.`;
+interface AnalysisScaffold {
+  input: CustomIncidentInput;
+  nowIso: string;
+  suffix: string;
+  incidentId: string;
+  targetFile: string;
+  repoFullName?: string;
+  repoLabel: string;
+  firstLine: string;
+  explanation: string;
+  classification: ReturnType<typeof classifyLogsDeterministically>;
+  unifiedDiff: string;
+  patchedContent: string;
+  regressionTest: ReturnType<typeof buildRegressionTestSkeleton>;
+  proposalHash: string;
+  injectionCount: number;
+}
 
-  const record: IncidentRecord = {
+function buildAnalyzedIncidentRecord(ctx: AnalysisScaffold): IncidentDetailResponse {
+  const { input, nowIso, suffix, incidentId, targetFile, repoFullName, repoLabel, firstLine, explanation, classification, unifiedDiff } = ctx;
+  const serviceName = input.service.trim() || "custom-service";
+  const evidence: Array<{ kind: "trace" | "code"; source: string; reference: string; summary: string }> = [
+    { kind: "trace", source: "submitted_logs", reference: targetFile, summary: input.logsOrTrace.trim().slice(0, 260) },
+  ];
+  if (input.fileContent) {
+    evidence.push({
+      kind: "code",
+      source: repoLabel,
+      reference: targetFile,
+      summary: `Inspected ${input.fileContent.split(/\r?\n/).length} lines of ${targetFile}.`,
+    });
+  }
+
+  const incident: IncidentRecord = {
     incident_id: incidentId,
     fingerprint: `fp-${suffix}`,
     alert_name: input.title.trim() || `${input.service} alert`,
-    service: input.service.trim() || "custom-service",
+    service: serviceName,
     status: "awaiting_approval",
     occurrence_count: 1,
     created_at: nowIso,
@@ -258,12 +255,7 @@ export async function analyzeCustomIncidentLocally(input: CustomIncidentInput): 
     alerts: [
       {
         status: "firing",
-        labels: {
-          alertname: input.title.trim(),
-          service: input.service.trim(),
-          severity: input.severity,
-          repository: repoLabel,
-        },
+        labels: { alertname: input.title.trim(), service: input.service.trim(), severity: input.severity, repository: repoLabel },
         annotations: { summary: `${classification.category}: ${firstLine.slice(0, 140)}` },
         startsAt: nowIso,
       },
@@ -293,31 +285,12 @@ export async function analyzeCustomIncidentLocally(input: CustomIncidentInput): 
       cited_trace_ids: [`trace-${suffix}`],
       cited_files: [targetFile],
       runbook_used: `runbooks/${classification.category}.md`,
-      evidence: [
-        {
-          kind: "trace",
-          source: "submitted_logs",
-          reference: targetFile,
-          summary: input.logsOrTrace.trim().slice(0, 260),
-        },
-        ...(input.fileContent
-          ? [
-              {
-                kind: "code" as const,
-                source: repoLabel,
-                reference: targetFile,
-                summary: `Inspected ${input.fileContent.split(/\r?\n/).length} lines of ${targetFile}.`,
-              },
-            ]
-          : []),
-      ],
+      evidence,
       remediation_summary: classification.summary,
       remediation_diff: unifiedDiff,
       recommended_action: classification.recommendedAction,
       grounding_score: input.fileContent ? 0.94 : 0.81,
-      grounding_issues: input.fileContent
-        ? []
-        : ["Analyzed from logs without attached source file preview."],
+      grounding_issues: input.fileContent ? [] : ["Analyzed from logs without attached source file preview."],
     },
     prompt_tokens: 0,
     completion_tokens: 0,
@@ -326,16 +299,16 @@ export async function analyzeCustomIncidentLocally(input: CustomIncidentInput): 
     approved_by: null,
     decision_comment: null,
     partial_observability: false,
-    warnings: injectionMatches.length
-      ? [`Sanitized ${injectionMatches.length} prompt-injection phrase(s) from untrusted log payload.`]
+    warnings: ctx.injectionCount
+      ? [`Sanitized ${ctx.injectionCount} prompt-injection phrase(s) from untrusted log payload.`]
       : [],
     source_type: "alertmanager",
     is_simulated: false,
     repo_full_name: repoFullName,
   };
 
-  const detail: IncidentDetailResponse = {
-    incident: record,
+  return {
+    incident,
     jaeger_trace_urls: {},
     audit_events: [
       {
@@ -343,17 +316,20 @@ export async function analyzeCustomIncidentLocally(input: CustomIncidentInput): 
         incident_id: incidentId,
         actor: "sentinel-analyzer",
         action: "incident.analyzed",
-        detail: `Analyzed logs for ${record.service} (${classification.category}) against ${repoLabel}`,
+        detail: `Analyzed logs for ${serviceName} (${classification.category}) against ${repoLabel}`,
         timestamp: nowIso,
       },
     ],
   };
+}
 
+function buildAnalyzedProposal(ctx: AnalysisScaffold): RemediationProposal {
+  const { nowIso, suffix, incidentId, targetFile, repoFullName, explanation, classification, unifiedDiff, patchedContent, regressionTest, proposalHash } = ctx;
   const effectiveType: RemediationType = /\.(ts|tsx|js|jsx)$/i.test(targetFile)
     ? "typescript_source"
     : classification.remediationType;
 
-  const proposal: RemediationProposal = {
+  return {
     proposal_id: `rem-${suffix}`,
     incident_id: incidentId,
     remediation_type: effectiveType,
@@ -385,29 +361,22 @@ export async function analyzeCustomIncidentLocally(input: CustomIncidentInput): 
     created_at: nowIso,
     updated_at: nowIso,
   };
+}
 
-  const postmortem: PostmortemRecord = {
+function buildAnalyzedPostmortem(ctx: AnalysisScaffold, service: string): PostmortemRecord {
+  const { input, nowIso, suffix, incidentId, targetFile, repoFullName, repoLabel, firstLine, explanation, classification, regressionTest, proposalHash } = ctx;
+  return {
     postmortem_id: `pm-${suffix}`,
     incident_id: incidentId,
-    service: record.service,
+    service,
     severity: input.severity,
     root_cause_category: classification.category,
-    executive_summary: `${record.alert_name} on ${record.service} traced to ${classification.category} (${targetFile}).`,
-    impact: `Service ${record.service} experienced elevated failures triggered by ${classification.category}.`,
+    executive_summary: `${input.title.trim() || `${input.service} alert`} on ${service} traced to ${classification.category} (${targetFile}).`,
+    impact: `Service ${service} experienced elevated failures triggered by ${classification.category}.`,
     detection: "Captured via Sentinel Repo & Log Analyzer.",
     timeline: [
-      {
-        timestamp: nowIso,
-        phase: "Detection",
-        actor: "sentinel-analyzer",
-        description: `Ingested stack trace / telemetry (${firstLine.slice(0, 120)}).`,
-      },
-      {
-        timestamp: nowIso,
-        phase: "Remediation Proposed",
-        actor: "sentinel-patch-engine",
-        description: `Generated contextual unified diff for ${targetFile} (SHA-256 ${proposalHash.slice(0, 16)}...).`,
-      },
+      { timestamp: nowIso, phase: "Detection", actor: "sentinel-analyzer", description: `Ingested stack trace / telemetry (${firstLine.slice(0, 120)}).` },
+      { timestamp: nowIso, phase: "Remediation Proposed", actor: "sentinel-patch-engine", description: `Generated contextual unified diff for ${targetFile} (SHA-256 ${proposalHash.slice(0, 16)}...).` },
     ],
     root_cause: explanation,
     contributing_factors: [`Target module: ${targetFile}`, `Repository: ${repoLabel}`],
@@ -418,12 +387,7 @@ export async function analyzeCustomIncidentLocally(input: CustomIncidentInput): 
     ],
     what_went_wrong: ["Failure guard or resource bound was missing prior to incident."],
     preventive_actions: [
-      {
-        owner: "sre-oncall",
-        priority: "P1",
-        description: `Review and apply regression test ${regressionTest.relativePath}.`,
-        status: "open",
-      },
+      { owner: "sre-oncall", priority: "P1", description: `Review and apply regression test ${regressionTest.relativePath}.`, status: "open" },
     ],
     action_owners: ["sre-oncall"],
     supporting_evidence: [firstLine.slice(0, 160), `Proposal SHA-256: ${proposalHash}`],
@@ -435,7 +399,47 @@ export async function analyzeCustomIncidentLocally(input: CustomIncidentInput): 
     repo_full_name: repoFullName,
     created_at: nowIso,
   };
+}
 
+export async function analyzeCustomIncidentLocally(input: CustomIncidentInput): Promise<{
+  detail: IncidentDetailResponse;
+  proposal: RemediationProposal;
+  postmortem: PostmortemRecord;
+}> {
+  const nowIso = new Date().toISOString();
+  const suffix = sha256PureHex(`${input.service}:${input.title}:${nowIso}`).slice(0, 8);
+  const incidentId = `inc-custom-${suffix}`;
+  const injectionMatches = detectPromptInjection(input.logsOrTrace);
+  const classification = classifyLogsDeterministically(input.logsOrTrace);
+  const targetFile = (input.filePath || "").trim() || "runtime-logs";
+  const repoFullName = extractRepoFullName(input.repoUrl);
+  const { unifiedDiff, patchedContent } = buildContextualDiff(targetFile, input.fileContent || "", classification.rule);
+  const regressionTest = buildRegressionTestSkeleton(targetFile, input.service, classification.category, incidentId);
+  const proposalHash = await computeSha256Hex(
+    JSON.stringify({ incidentId, targetFile, unifiedDiff, patchedContent, testPath: regressionTest.relativePath }),
+  );
+  const firstLine = input.logsOrTrace.split(/\r?\n/).find((l) => l.trim()) || input.title;
+  const repoLabel = (input.repoUrl || "").trim() || "custom-workspace";
+  const scaffold: AnalysisScaffold = {
+    input,
+    nowIso,
+    suffix,
+    incidentId,
+    targetFile,
+    repoFullName,
+    repoLabel,
+    firstLine,
+    explanation: `Matched ${classification.category} signals in submitted trace (${firstLine.slice(0, 180)}). Target file: ${targetFile}.`,
+    classification,
+    unifiedDiff,
+    patchedContent,
+    regressionTest,
+    proposalHash,
+    injectionCount: injectionMatches.length,
+  };
+  const detail = buildAnalyzedIncidentRecord(scaffold);
+  const proposal = buildAnalyzedProposal(scaffold);
+  const postmortem = buildAnalyzedPostmortem(scaffold, detail.incident.service);
   return { detail, proposal, postmortem };
 }
 
