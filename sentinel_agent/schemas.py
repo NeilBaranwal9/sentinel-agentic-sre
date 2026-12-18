@@ -317,6 +317,20 @@ class RemediationRequest(BaseModel):
 
     remediation_type: RemediationType | None = None
     use_llm: bool = False
+    repo_url: str | None = Field(default=None, max_length=512)
+    repo_path: str | None = Field(default=None, max_length=512)
+
+
+class CustomTriageRequest(BaseModel):
+    """User-supplied incident logs/stack trace and optional repository target for live analysis."""
+
+    title: str = Field(min_length=2, max_length=200)
+    service: str = Field(min_length=1, max_length=120)
+    severity: SeverityLevel = "critical"
+    logs_or_trace: str = Field(min_length=4, max_length=40_000)
+    repo_url: str | None = Field(default=None, max_length=512)
+    repo_path: str | None = Field(default=None, max_length=512)
+    file_path: str | None = Field(default=None, max_length=512)
 
 
 class RemediationDecisionRequest(BaseModel):

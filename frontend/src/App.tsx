@@ -1,16 +1,33 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Cloud, Cpu, FileText, Lock, LogOut, Play, Plug, ShieldAlert, Sparkles, Unlock, Wrench } from "lucide-react";
-import { isAwsLiveMode, isStaticDemoActive, sentinelApi } from "./api/client";
+import { AlertCircle, CheckCircle2, Info, Sparkles, X } from "lucide-react";
+import {
+  getEffectiveApiBaseUrl,
+  isAwsLiveMode,
+  probeBackendHealth,
+  configureBackendApiUrl,
+  sentinelApi,
+} from "./api/client";
 import { AwsArchitectureTab } from "./components/AwsArchitectureTab";
 import { ChaosControlPanel } from "./components/ChaosControlPanel";
 import { EvalScorecardTab } from "./components/EvalScorecardTab";
 import { ExecutionCenterTab } from "./components/ExecutionCenterTab";
 import { IntegrationsTab } from "./components/IntegrationsTab";
 import { LiveInvestigationView } from "./components/LiveInvestigationView";
+import { OverviewQuickstartPage } from "./components/OverviewQuickstartPage";
 import { PostmortemCenterTab } from "./components/PostmortemCenterTab";
 import { RemediationCenterTab } from "./components/RemediationCenterTab";
+import { RepoLogAnalyzerPage } from "./components/RepoLogAnalyzerPage";
+import { CommandPalette } from "./components/shell/CommandPalette";
+import { HelpDrawer } from "./components/shell/HelpDrawer";
+import { buildNavItems } from "./components/shell/navigation";
+import { SidebarNav } from "./components/shell/SidebarNav";
+import { TopUtilityBar } from "./components/shell/TopUtilityBar";
 import { TriageReportGate } from "./components/TriageReportGate";
+import { getStoredTheme, loadWorkspaceState, setStoredTheme } from "./lib/workspaceStore";
 import type {
+  AppPageId,
+  AppTheme,
+  ApprovalDecisionRequest,
   AuthSessionStatus,
   AWSCloudWatchResponse,
   AWSDynamoDBResponse,
@@ -22,8 +39,10 @@ import type {
   AWSStatusResponse,
   BenchmarkReport,
   ChaosStatusResponse,
+  CustomIncidentInput,
   DemoScenarioSpec,
   EvalReport,
+  ExecutionActionType,
   ExecutionRecord,
   GitHubPRRecord,
   IncidentDetailResponse,
@@ -32,44 +51,142 @@ import type {
   K8sClusterState,
   PostmortemAnalytics,
   PostmortemRecord,
+  QuickstartProgress,
   RemediationProposal,
+  RemediationType,
+  RepoWorkspace,
   StreamEventEnvelope,
 } from "./types/api";
 
-export type SentinelApiLike = Pick<
-  typeof sentinelApi,
-  | "getChaosStatus"
-  | "injectFault"
-  | "resetChaos"
-  | "toggleTraffic"
-  | "listIncidents"
-  | "getIncident"
-  | "approveIncident"
-  | "rejectIncident"
-  | "getLatestEvals"
-  | "subscribeIncidentStream"
-> &
-  Partial<typeof sentinelApi>;
+export interface SentinelApiLike {
+  getAuthSession?: () => Promise<AuthSessionStatus>;
+  loginOperator?: (token: string, actor?: string) => Promise<AuthSessionStatus>;
+  logoutOperator?: () => Promise<{ status: string }>;
+  getDemoScenarios?: () => Promise<DemoScenarioSpec[]>;
+  triggerDemoScenario?: (scenarioId: string) => Promise<{
+    status: string;
+    scenario_id: string;
+    incident_id: string;
+    detail: IncidentDetailResponse;
+  }>;
+  generateDemoPostmortem?: (incidentId: string) => Promise<PostmortemRecord>;
+  inspectGitHubRepo?: (repoUrl: string, filePath?: string) => Promise<RepoWorkspace>;
+  analyzeCustomIncident?: (input: CustomIncidentInput) => Promise<IncidentDetailResponse>;
+  getChaosStatus: () => Promise<ChaosStatusResponse>;
+  injectFault: (faultId: string) => Promise<Record<string, unknown>>;
+  resetChaos: () => Promise<Record<string, unknown>>;
+  toggleTraffic: (enabled: boolean, mode: "normal" | "burst") => Promise<Record<string, unknown>>;
+  listIncidents: (limit?: number) => Promise<IncidentSummary[]>;
+  getIncident: (incidentId: string) => Promise<IncidentDetailResponse>;
+  approveIncident: (
+    incidentId: string,
+    decision: ApprovalDecisionRequest,
+  ) => Promise<IncidentDetailResponse>;
+  rejectIncident: (
+    incidentId: string,
+    decision: ApprovalDecisionRequest,
+  ) => Promise<IncidentDetailResponse>;
+  getLatestEvals: () => Promise<EvalReport>;
+  getBenchmarks?: () => Promise<BenchmarkReport>;
+  getBenchmarkHistory?: () => Promise<BenchmarkReport[]>;
+  listRemediations?: (incidentId?: string) => Promise<RemediationProposal[]>;
+  generateRemediation?: (
+    incidentId: string,
+    remediationType?: RemediationType,
+  ) => Promise<RemediationProposal>;
+  approveRemediation?: (
+    proposalId: string,
+    body: { actor: string; comment: string; expected_proposal_hash?: string },
+  ) => Promise<RemediationProposal>;
+  rejectRemediation?: (
+    proposalId: string,
+    body: { actor: string; comment: string; expected_proposal_hash?: string },
+  ) => Promise<RemediationProposal>;
+  createGitHubDraftPR?: (
+    proposalId: string,
+    body: { repo?: string; base_branch?: string; actor?: string },
+  ) => Promise<GitHubPRRecord>;
+  listGitHubPRs?: (incidentId?: string) => Promise<GitHubPRRecord[]>;
+  listExecutions?: (incidentId?: string) => Promise<ExecutionRecord[]>;
+  proposeExecution?: (body: {
+    incident_id: string;
+    proposal_id?: string;
+    action_type: ExecutionActionType;
+    target_service: string;
+    parameters?: Record<string, unknown>;
+    reason?: string;
+  }) => Promise<ExecutionRecord>;
+  approveExecution?: (
+    executionId: string,
+    body: { actor: string; reason: string; expected_action_hash?: string; ttl_seconds?: number },
+  ) => Promise<ExecutionRecord>;
+  rejectExecution?: (
+    executionId: string,
+    body: { actor: string; reason: string },
+  ) => Promise<ExecutionRecord>;
+  runExecution?: (executionId: string) => Promise<ExecutionRecord>;
+  getK8sState?: () => Promise<K8sClusterState>;
+  listPostmortems?: () => Promise<PostmortemRecord[]>;
+  generatePostmortem?: (incidentId: string) => Promise<PostmortemRecord>;
+  getPostmortemAnalytics?: () => Promise<PostmortemAnalytics>;
+  postmortemExportUrl?: (incidentId: string, format: "md" | "pdf") => string;
+  downloadPostmortemClient?: (pm: PostmortemRecord, format: "md" | "json") => void;
+  getIntegrationsStatus?: () => Promise<IntegrationsStatusResponse>;
+  testNotificationChannel?: (
+    channel: "slack" | "pagerduty",
+    targetHint?: string,
+  ) => Promise<unknown>;
+  resetSandboxWorkspace?: () => void;
+  getAwsStatus?: () => Promise<AWSStatusResponse>;
+  runAwsPipeline?: (scenarioId: string) => Promise<import("./types/api").AWSPipelineRunResponse>;
+  getAwsS3Objects?: (prefix?: string) => Promise<AWSS3ObjectsResponse>;
+  getAwsS3Object?: (key: string) => Promise<{ key: string; content: string; content_type: string }>;
+  getAwsSqsStatus?: () => Promise<AWSSQSStatusResponse>;
+  simulateAwsDlq?: () => Promise<import("./types/api").AWSDlqSimResponse>;
+  getAwsSnsStatus?: () => Promise<AWSSNSStatusResponse>;
+  getAwsLambdaStatus?: () => Promise<AWSLambdaStatusResponse>;
+  invokeAwsLambda?: (
+    scenarioId: string,
+    forceError?: boolean,
+  ) => Promise<import("./types/api").AWSLambdaInvokeResponse>;
+  getAwsDynamoDb?: (service?: string) => Promise<AWSDynamoDBResponse>;
+  getAwsIamPolicies?: () => Promise<AWSIAMResponse>;
+  getAwsCloudWatch?: () => Promise<AWSCloudWatchResponse>;
+  subscribeIncidentStream: (
+    incidentId: string,
+    onEvent: (event: StreamEventEnvelope) => void,
+    onError?: (err: Event) => void,
+  ) => () => void;
+}
 
-export interface AppProps {
+interface AppProps {
   api?: SentinelApiLike;
 }
 
-type TabId = "command" | "aws" | "remediation" | "execution" | "postmortems" | "integrations" | "evals";
-
 export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
-  const [activeTab, setActiveTab] = useState<TabId>("command");
+  const isCustomInjectedApi = api !== sentinelApi;
+
+  const [theme, setTheme] = useState<AppTheme>(getStoredTheme);
+  const [activePage, setActivePage] = useState<AppPageId>("overview");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [helpDrawerOpen, setHelpDrawerOpen] = useState(false);
+  const [commandOpen, setCommandOpen] = useState(false);
+
+  const [backendReachable, setBackendReachable] = useState<boolean>(isCustomInjectedApi);
+  const [apiBaseUrl, setApiBaseUrl] = useState<string>(getEffectiveApiBaseUrl);
+
+  const [authStatus, setAuthStatus] = useState<AuthSessionStatus | null>(null);
+  const [demoScenarios, setDemoScenarios] = useState<DemoScenarioSpec[]>([]);
   const [chaosStatus, setChaosStatus] = useState<ChaosStatusResponse | null>(null);
-  const [busyFault, setBusyFault] = useState<string | null>(null);
   const [incidents, setIncidents] = useState<IncidentSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedDetail, setSelectedDetail] = useState<IncidentDetailResponse | null>(null);
   const [liveEvents, setLiveEvents] = useState<StreamEventEnvelope[]>([]);
-  const [submittingDecision, setSubmittingDecision] = useState(false);
   const [evalReport, setEvalReport] = useState<EvalReport | null>(null);
   const [benchmarkReport, setBenchmarkReport] = useState<BenchmarkReport | null>(null);
   const [benchmarkHistory, setBenchmarkHistory] = useState<BenchmarkReport[]>([]);
-  const [loadingEvals, setLoadingEvals] = useState(false);
+
   const [remediations, setRemediations] = useState<RemediationProposal[]>([]);
   const [prs, setPrs] = useState<GitHubPRRecord[]>([]);
   const [executions, setExecutions] = useState<ExecutionRecord[]>([]);
@@ -77,89 +194,180 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
   const [postmortems, setPostmortems] = useState<PostmortemRecord[]>([]);
   const [pmAnalytics, setPmAnalytics] = useState<PostmortemAnalytics | null>(null);
   const [integrationsData, setIntegrationsData] = useState<IntegrationsStatusResponse | null>(null);
-  const [loadingIntegrations, setLoadingIntegrations] = useState(false);
-  const [busySentinel2, setBusySentinel2] = useState(false);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  const [authSession, setAuthSession] = useState<AuthSessionStatus | null>(null);
-  const [demoScenarios, setDemoScenarios] = useState<DemoScenarioSpec[]>([]);
-  const [showLoginModal, setShowLoginModal] = useState(false);
-  const [loginToken, setLoginToken] = useState("");
-  const [loginActor, setLoginActor] = useState("sre-operator");
-  const [busyDemoId, setBusyDemoId] = useState<string | null>(null);
+
   const [awsStatus, setAwsStatus] = useState<AWSStatusResponse | null>(null);
-  const [awsS3, setAwsS3] = useState<AWSS3ObjectsResponse | null>(null);
-  const [awsSqs, setAwsSqs] = useState<AWSSQSStatusResponse | null>(null);
-  const [awsSns, setAwsSns] = useState<AWSSNSStatusResponse | null>(null);
-  const [awsDdb, setAwsDdb] = useState<AWSDynamoDBResponse | null>(null);
-  const [awsIam, setAwsIam] = useState<AWSIAMResponse | null>(null);
-  const [awsCw, setAwsCw] = useState<AWSCloudWatchResponse | null>(null);
-  const [awsLambdaStatus, setAwsLambdaStatus] = useState<AWSLambdaStatusResponse | null>(null);
+  const [awsS3Data, setAwsS3Data] = useState<AWSS3ObjectsResponse | null>(null);
+  const [awsSqsData, setAwsSqsData] = useState<AWSSQSStatusResponse | null>(null);
+  const [awsSnsData, setAwsSnsData] = useState<AWSSNSStatusResponse | null>(null);
+  const [awsLambdaData, setAwsLambdaData] = useState<AWSLambdaStatusResponse | null>(null);
+  const [awsDdbData, setAwsDdbData] = useState<AWSDynamoDBResponse | null>(null);
+  const [awsIamData, setAwsIamData] = useState<AWSIAMResponse | null>(null);
+  const [awsCwData, setAwsCwData] = useState<AWSCloudWatchResponse | null>(null);
   const [awsError, setAwsError] = useState<string | null>(null);
   const [loadingAws, setLoadingAws] = useState(false);
+
+  const [connectedRepos, setConnectedRepos] = useState<RepoWorkspace[]>(
+    () => loadWorkspaceState().connectedRepos,
+  );
+  const [quickstart, setQuickstart] = useState<QuickstartProgress>(
+    () => loadWorkspaceState().quickstart,
+  );
+
+  const [busyFault, setBusyFault] = useState<string | null>(null);
+  const [submittingDecision, setSubmittingDecision] = useState(false);
+  const [busySentinel2, setBusySentinel2] = useState(false);
+  const [loadingEvals, setLoadingEvals] = useState(false);
+  const [loadingIntegrations, setLoadingIntegrations] = useState(false);
+
+  const [flashMessage, setFlashMessage] = useState<{
+    kind: "error" | "success" | "info";
+    text: string;
+  } | null>(null);
+
   const awsLoadInFlightRef = useRef(false);
+
+  const syncLocalWorkspaceSignals = useCallback(() => {
+    const ws = loadWorkspaceState();
+    setConnectedRepos(ws.connectedRepos);
+    setQuickstart(ws.quickstart);
+  }, []);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === "dark") {
+      root.classList.add("dark");
+    } else {
+      root.classList.remove("dark");
+    }
+    setStoredTheme(theme);
+  }, [theme]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const loadIncidentDetail = useCallback(
+    async (incidentId: string) => {
+      try {
+        const detail = await api.getIncident(incidentId);
+        setSelectedDetail(detail);
+      } catch (err) {
+        setFlashMessage({
+          kind: "error",
+          text: err instanceof Error ? err.message : "Failed loading incident details",
+        });
+      }
+    },
+    [api],
+  );
+
+  const loadSentinel2Data = useCallback(
+    async (incidentId: string | null) => {
+      try {
+        const [remList, prList, execList, k8s, pms, pma] = await Promise.all([
+          api.listRemediations
+            ? api.listRemediations(incidentId ?? undefined).catch(() => [])
+            : Promise.resolve([]),
+          api.listGitHubPRs
+            ? api.listGitHubPRs(incidentId ?? undefined).catch(() => [])
+            : Promise.resolve([]),
+          api.listExecutions
+            ? api.listExecutions(incidentId ?? undefined).catch(() => [])
+            : Promise.resolve([]),
+          api.getK8sState ? api.getK8sState().catch(() => null) : Promise.resolve(null),
+          api.listPostmortems ? api.listPostmortems().catch(() => []) : Promise.resolve([]),
+          api.getPostmortemAnalytics
+            ? api.getPostmortemAnalytics().catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        setRemediations(remList);
+        setPrs(prList);
+        setExecutions(execList);
+        if (k8s) setK8sState(k8s);
+        setPostmortems(pms);
+        if (pma) setPmAnalytics(pma);
+      } catch {
+        // Silent background sync fallback
+      }
+    },
+    [api],
+  );
+
+  const loadIntegrations = useCallback(async () => {
+    if (!api.getIntegrationsStatus) return;
+    setLoadingIntegrations(true);
+    try {
+      const data = await api.getIntegrationsStatus();
+      setIntegrationsData(data);
+    } finally {
+      setLoadingIntegrations(false);
+    }
+  }, [api]);
 
   const loadAwsStatusOnly = useCallback(async () => {
     if (!api.getAwsStatus) return;
     try {
-      const st = await api.getAwsStatus();
-      setAwsStatus(st);
-      if (st.provider === "aws" && st.healthy === false) {
-        setAwsError(st.localstack_error ?? "Live AWS status check reported unhealthy.");
-      } else {
-        setAwsError(null);
-      }
+      const status = await api.getAwsStatus();
+      setAwsStatus(status);
+      setAwsError(null);
     } catch (err) {
-      setAwsError(err instanceof Error ? err.message : "Failed querying AWS status.");
+      const msg = err instanceof Error ? err.message : "Failed checking AWS infrastructure status";
+      setAwsStatus(null);
+      setAwsError(msg);
     }
   }, [api]);
 
+  // Max-2-concurrency batching prevents 429 Lambda throttling on 10-concurrency AWS quota
   const loadAwsData = useCallback(async () => {
     if (!api.getAwsStatus || awsLoadInFlightRef.current) return;
     awsLoadInFlightRef.current = true;
     setLoadingAws(true);
     setAwsError(null);
     try {
-      // Cap concurrent AWS Lambda calls to max 2 in-flight to respect account concurrency limits.
-      try {
-        const st = await api.getAwsStatus();
-        setAwsStatus(st);
-        if (st.provider === "aws" && st.healthy === false) {
-          setAwsError(st.localstack_error ?? "Live AWS status check reported unhealthy.");
-        }
-      } catch (err) {
-        setAwsStatus(null);
-        setAwsError(err instanceof Error ? err.message : "Failed querying AWS status.");
-      }
-
-      const [s3Res, sqsRes] = await Promise.allSettled([
-        api.getAwsS3Objects ? api.getAwsS3Objects() : Promise.resolve(null),
-        api.getAwsSqsStatus ? api.getAwsSqsStatus() : Promise.resolve(null),
-      ]);
-      if (s3Res.status === "fulfilled" && s3Res.value) setAwsS3(s3Res.value);
-      if (sqsRes.status === "fulfilled" && sqsRes.value) setAwsSqs(sqsRes.value);
-
-      const [snsRes, ddbRes] = await Promise.allSettled([
-        api.getAwsSnsStatus ? api.getAwsSnsStatus() : Promise.resolve(null),
-        api.getAwsDynamoDb ? api.getAwsDynamoDb() : Promise.resolve(null),
-      ]);
-      if (snsRes.status === "fulfilled" && snsRes.value) setAwsSns(snsRes.value);
-      if (ddbRes.status === "fulfilled" && ddbRes.value) setAwsDdb(ddbRes.value);
-
-      const [iamRes, cwRes] = await Promise.allSettled([
-        api.getAwsIamPolicies ? api.getAwsIamPolicies() : Promise.resolve(null),
-        api.getAwsCloudWatch ? api.getAwsCloudWatch() : Promise.resolve(null),
-      ]);
-      if (iamRes.status === "fulfilled" && iamRes.value) setAwsIam(iamRes.value);
-      if (cwRes.status === "fulfilled" && cwRes.value) setAwsCw(cwRes.value);
-
-      if (api.getAwsLambdaStatus) {
+      const runSafe = async <T,>(fn?: () => Promise<T>): Promise<T | null> => {
+        if (!fn) return null;
         try {
-          const lamVal = await api.getAwsLambdaStatus();
-          if (lamVal) setAwsLambdaStatus(lamVal);
-        } catch {
-          // Non-fatal secondary status
+          return await fn();
+        } catch (err) {
+          setAwsError((prev) => prev ?? (err instanceof Error ? err.message : "AWS request failed"));
+          return null;
         }
-      }
+      };
+
+      const [status, s3] = await Promise.all([
+        runSafe(() => api.getAwsStatus!()),
+        runSafe(() => (api.getAwsS3Objects ? api.getAwsS3Objects() : Promise.resolve(null))),
+      ]);
+      const [sqs, sns] = await Promise.all([
+        runSafe(() => (api.getAwsSqsStatus ? api.getAwsSqsStatus() : Promise.resolve(null))),
+        runSafe(() => (api.getAwsSnsStatus ? api.getAwsSnsStatus() : Promise.resolve(null))),
+      ]);
+      const [lambdaSt, ddb] = await Promise.all([
+        runSafe(() => (api.getAwsLambdaStatus ? api.getAwsLambdaStatus() : Promise.resolve(null))),
+        runSafe(() => (api.getAwsDynamoDb ? api.getAwsDynamoDb() : Promise.resolve(null))),
+      ]);
+      const [iam, cw] = await Promise.all([
+        runSafe(() => (api.getAwsIamPolicies ? api.getAwsIamPolicies() : Promise.resolve(null))),
+        runSafe(() => (api.getAwsCloudWatch ? api.getAwsCloudWatch() : Promise.resolve(null))),
+      ]);
+
+      setAwsStatus(status);
+      if (s3) setAwsS3Data(s3);
+      if (sqs) setAwsSqsData(sqs);
+      if (sns) setAwsSnsData(sns);
+      if (lambdaSt) setAwsLambdaData(lambdaSt);
+      if (ddb) setAwsDdbData(ddb);
+      if (iam) setAwsIamData(iam);
+      if (cw) setAwsCwData(cw);
+    } catch (err) {
+      setAwsError(err instanceof Error ? err.message : "Failed loading AWS resources");
     } finally {
       awsLoadInFlightRef.current = false;
       setLoadingAws(false);
@@ -168,89 +376,46 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
 
   const loadDemoAndAuth = useCallback(async () => {
     try {
-      const [sessRes, scenRes] = await Promise.allSettled([
-        api.getAuthSession ? api.getAuthSession() : Promise.resolve(null),
-        api.getDemoScenarios ? api.getDemoScenarios() : Promise.resolve([]),
+      if (!isCustomInjectedApi) {
+        const probe = await probeBackendHealth();
+        setBackendReachable(probe.reachable);
+        setApiBaseUrl(probe.baseUrl);
+      }
+      const [auth, scenarios] = await Promise.all([
+        api.getAuthSession ? api.getAuthSession().catch(() => null) : Promise.resolve(null),
+        api.getDemoScenarios ? api.getDemoScenarios().catch(() => []) : Promise.resolve([]),
       ]);
-      if (sessRes.status === "fulfilled" && sessRes.value) {
-        setAuthSession(sessRes.value);
-      }
-      if (scenRes.status === "fulfilled" && Array.isArray(scenRes.value)) {
-        setDemoScenarios(scenRes.value);
-      }
+      if (auth) setAuthStatus(auth);
+      setDemoScenarios(scenarios);
     } catch {
-      // Optional in standalone unit mocks
+      // ignore offline
     }
-  }, [api]);
+  }, [api, isCustomInjectedApi]);
 
-  const refreshAll = useCallback(async () => {
-    try {
-      const [chaosRes, incList] = await Promise.allSettled([
-        api.getChaosStatus(),
-        api.listIncidents(50),
-      ]);
-      if (chaosRes.status === "fulfilled") {
-        setChaosStatus(chaosRes.value);
-      }
-      if (incList.status === "fulfilled") {
-        setIncidents(incList.value);
-        setSelectedId((prev) => prev ?? incList.value[0]?.incident_id ?? null);
-      }
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Failed refreshing state");
-    }
-  }, [api]);
-
-  const loadIncidentDetail = useCallback(
-    async (incId: string) => {
+  const refreshAll = useCallback(
+    async (preserveDetail = false) => {
       try {
-        const detail = await api.getIncident(incId);
-        setSelectedDetail(detail);
+        const [chaos, list] = await Promise.all([api.getChaosStatus(), api.listIncidents(50)]);
+        setChaosStatus(chaos);
+        setIncidents(list);
+        if (list.length > 0 && (!selectedId || !list.some((i) => i.incident_id === selectedId))) {
+          setSelectedId(list[0].incident_id);
+        }
+        if (selectedId && !preserveDetail) {
+          await Promise.all([loadIncidentDetail(selectedId), loadSentinel2Data(selectedId)]);
+        } else {
+          await loadSentinel2Data(selectedId ?? list[0]?.incident_id ?? null);
+        }
+        syncLocalWorkspaceSignals();
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : "Failed loading incident");
+        setFlashMessage({
+          kind: "error",
+          text: err instanceof Error ? err.message : "Failed polling workspace status",
+        });
       }
     },
-    [api]
+    [api, selectedId, loadIncidentDetail, loadSentinel2Data, syncLocalWorkspaceSignals],
   );
-
-  const loadSentinel2Data = useCallback(
-    async (incidentId?: string | null) => {
-      try {
-        const [remList, prList, execList, cluster, pms, analytics, integ] = await Promise.all([
-          api.listRemediations ? api.listRemediations(incidentId ?? undefined) : Promise.resolve(null),
-          api.listGitHubPRs ? api.listGitHubPRs(incidentId ?? undefined) : Promise.resolve(null),
-          api.listExecutions ? api.listExecutions(incidentId ?? undefined) : Promise.resolve(null),
-          api.getK8sState ? api.getK8sState() : Promise.resolve(null),
-          api.listPostmortems ? api.listPostmortems() : Promise.resolve(null),
-          api.getPostmortemAnalytics ? api.getPostmortemAnalytics() : Promise.resolve(null),
-          api.getIntegrationsStatus ? api.getIntegrationsStatus() : Promise.resolve(null),
-        ]);
-        if (remList) setRemediations(remList);
-        if (prList) setPrs(prList);
-        if (execList) setExecutions(execList);
-        if (cluster) setK8sState(cluster);
-        if (pms) setPostmortems(pms);
-        if (analytics) setPmAnalytics(analytics);
-        if (integ) setIntegrationsData(integ);
-      } catch {
-        // Non-blocking background sync for secondary tabs
-      }
-    },
-    [api]
-  );
-
-  const loadIntegrations = useCallback(async () => {
-    if (!api.getIntegrationsStatus) return;
-    setLoadingIntegrations(true);
-    try {
-      const status = await api.getIntegrationsStatus();
-      setIntegrationsData(status);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Failed loading integrations status");
-    } finally {
-      setLoadingIntegrations(false);
-    }
-  }, [api]);
 
   const loadEvals = useCallback(async () => {
     setLoadingEvals(true);
@@ -264,7 +429,10 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
       if (bench) setBenchmarkReport(bench);
       if (Array.isArray(hist)) setBenchmarkHistory(hist);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Failed fetching eval scorecard");
+      setFlashMessage({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed fetching eval scorecard",
+      });
     } finally {
       setLoadingEvals(false);
     }
@@ -283,13 +451,13 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
   }, [loadDemoAndAuth, refreshAll, loadEvals, loadAwsStatusOnly]);
 
   useEffect(() => {
-    if (activeTab !== "aws") return;
+    if (activePage !== "aws") return;
     const heartbeat = window.setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       void loadAwsStatusOnly();
     }, 90_000);
     return () => window.clearInterval(heartbeat);
-  }, [activeTab, loadAwsStatusOnly]);
+  }, [activePage, loadAwsStatusOnly]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -312,7 +480,8 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
         ev.event === "github_pr_created" ||
         ev.event === "execution_proposed" ||
         ev.event === "execution_updated" ||
-        ev.event === "execution_completed"
+        ev.event === "execution_completed" ||
+        ev.event === "incident.analyzed"
       ) {
         void loadIncidentDetail(selectedId);
         void refreshAll();
@@ -322,27 +491,55 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
     return unsubscribe;
   }, [api, selectedId, loadIncidentDetail, refreshAll, loadSentinel2Data]);
 
+  const handleSelectPage = (page: AppPageId) => {
+    setActivePage(page);
+    if (page === "integrations") void loadIntegrations();
+    if (page === "aws") void loadAwsData();
+  };
+
+  const handleLogin = async (token: string, actor: string) => {
+    if (!api.loginOperator) return;
+    const session = await api.loginOperator(token, actor);
+    setAuthStatus(session);
+    setFlashMessage({
+      kind: "success",
+      text: `Signed in cleanly as ${session.actor}. HITL approvals and controls unlocked.`,
+    });
+  };
+
+  const handleLogout = async () => {
+    if (!api.logoutOperator) return;
+    await api.logoutOperator();
+    await loadDemoAndAuth();
+    setFlashMessage({ kind: "info", text: "Signed out of operator session." });
+  };
+
   const handleInjectFault = async (faultId: string) => {
     setBusyFault(faultId);
-    setErrorBanner(null);
+    setFlashMessage(null);
     try {
       await api.injectFault(faultId);
       await refreshAll();
+      setFlashMessage({ kind: "info", text: `Fault injected: ${faultId}` });
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Fault injection failed");
+      setFlashMessage({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Fault injection failed",
+      });
     } finally {
       setBusyFault(null);
     }
   };
 
-  const handleResetAll = async () => {
+  const handleResetChaos = async () => {
     setBusyFault("reset");
-    setErrorBanner(null);
+    setFlashMessage(null);
     try {
       await api.resetChaos();
       await refreshAll();
+      setFlashMessage({ kind: "success", text: "All simulated faults reset cleanly." });
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Reset failed");
+      setFlashMessage({ kind: "error", text: err instanceof Error ? err.message : "Reset failed" });
     } finally {
       setBusyFault(null);
     }
@@ -350,12 +547,15 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
 
   const handleToggleTraffic = async (enabled: boolean, mode: "normal" | "burst") => {
     setBusyFault("traffic");
-    setErrorBanner(null);
+    setFlashMessage(null);
     try {
       await api.toggleTraffic(enabled, mode);
       await refreshAll();
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Traffic toggle failed");
+      setFlashMessage({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Traffic toggle failed",
+      });
     } finally {
       setBusyFault(null);
     }
@@ -363,13 +563,17 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
 
   const handleApprove = async (incidentId: string, actor: string, comment: string) => {
     setSubmittingDecision(true);
-    setErrorBanner(null);
+    setFlashMessage(null);
     try {
       const updated = await api.approveIncident(incidentId, { actor, comment });
       setSelectedDetail(updated);
-      await refreshAll();
+      await refreshAll(true);
+      setFlashMessage({ kind: "success", text: `Incident ${incidentId} approved by ${actor}.` });
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Approve failed");
+      setFlashMessage({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Approve failed",
+      });
     } finally {
       setSubmittingDecision(false);
     }
@@ -377,13 +581,17 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
 
   const handleReject = async (incidentId: string, actor: string, comment: string) => {
     setSubmittingDecision(true);
-    setErrorBanner(null);
+    setFlashMessage(null);
     try {
       const updated = await api.rejectIncident(incidentId, { actor, comment });
       setSelectedDetail(updated);
-      await refreshAll();
+      await refreshAll(true);
+      setFlashMessage({ kind: "info", text: `Incident ${incidentId} rejected by ${actor}.` });
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Reject failed");
+      setFlashMessage({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Reject failed",
+      });
     } finally {
       setSubmittingDecision(false);
     }
@@ -391,532 +599,473 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
 
   const withBusyAction = async (label: string, fn: () => Promise<void>) => {
     setBusySentinel2(true);
-    setErrorBanner(null);
+    setFlashMessage(null);
     try {
       await fn();
+      await refreshAll();
       await loadSentinel2Data(selectedId);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : `${label} failed`);
+      setFlashMessage({
+        kind: "error",
+        text: err instanceof Error ? err.message : `${label} failed`,
+      });
     } finally {
       setBusySentinel2(false);
     }
   };
 
-  const handleTriggerDemo = async (scenarioId: string) => {
+  const handleInspectRepo = async (repoUrl: string, filePath?: string) => {
+    const inspectFn = api.inspectGitHubRepo ?? sentinelApi.inspectGitHubRepo;
+    const ws = await inspectFn(repoUrl, filePath);
+    syncLocalWorkspaceSignals();
+    setFlashMessage({
+      kind: "success",
+      text: `Loaded GitHub repository ${ws.fullName} (${ws.files.length} indexed files).`,
+    });
+    return ws;
+  };
+
+  const handleAnalyzeCustomIncident = async (input: CustomIncidentInput) => {
+    const analyzeFn = api.analyzeCustomIncident ?? sentinelApi.analyzeCustomIncident;
+    const detail = await analyzeFn(input);
+    setSelectedId(detail.incident.incident_id);
+    setSelectedDetail(detail);
+    await refreshAll();
+    await loadSentinel2Data(detail.incident.incident_id);
+    setFlashMessage({
+      kind: "success",
+      text: `Generated RCA & SHA-256 remediation diff for ${detail.incident.incident_id}.`,
+    });
+    return detail;
+  };
+
+  const handleTriggerSample = async (scenarioId: string) => {
     if (!api.triggerDemoScenario) return;
-    setBusyDemoId(scenarioId);
-    setErrorBanner(null);
+    setBusySentinel2(true);
+    setFlashMessage(null);
     try {
       const res = await api.triggerDemoScenario(scenarioId);
-      await refreshAll();
       setSelectedId(res.incident_id);
-      await loadIncidentDetail(res.incident_id);
+      setSelectedDetail(res.detail);
+      await refreshAll();
+      await loadSentinel2Data(res.incident_id);
+      setFlashMessage({
+        kind: "success",
+        text: `Loaded sample incident ${res.incident_id}.`,
+      });
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Failed triggering demo scenario");
+      setFlashMessage({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed loading sample template",
+      });
     } finally {
-      setBusyDemoId(null);
+      setBusySentinel2(false);
     }
   };
 
-  const handleOperatorLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!api.loginOperator || !loginToken.trim()) return;
-    setErrorBanner(null);
-    try {
-      const sess = await api.loginOperator(loginToken.trim(), loginActor.trim() || "sre-operator");
-      setAuthSession(sess);
-      setLoginToken("");
-      setShowLoginModal(false);
-      await loadSentinel2Data(selectedId);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Operator sign-in failed");
-    }
-  };
+  const selectedIncidentSummary =
+    incidents.find((i) => i.incident_id === selectedId) ?? incidents[0] ?? null;
 
-  const handleOperatorLogout = async () => {
-    if (!api.logoutOperator) return;
-    await api.logoutOperator().catch(() => undefined);
-    await loadDemoAndAuth();
-  };
-
-  const isDemoPublic = Boolean(authSession?.demo_mode);
-  const isOperator = !authSession?.auth_enforced || Boolean(authSession?.authenticated);
-
-  const selectedIncidentSummary = selectedId
-    ? (incidents.find((i) => i.incident_id === selectedId) ?? null)
-    : null;
+  const awsLiveActive = Boolean(awsStatus?.actual_aws_deployed);
+  const navItems = buildNavItems(awsLiveActive);
+  const currentNav = navItems.find((n) => n.id === activePage) ?? navItems[0];
+  const pendingRemCount = remediations.filter((r) => r.status === "pending_review").length;
+  const isServerlessMode = !isCustomInjectedApi && !backendReachable;
+  const activeRepo = connectedRepos[0] ?? null;
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="border-b border-slate-800 bg-slate-900/90 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-3">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-500/20 ring-1 ring-sky-500/40">
-              <ShieldAlert className="h-5 w-5 text-sky-400" />
-            </div>
-            <div>
-              <h1 className="flex items-center gap-1.5 text-lg font-bold tracking-tight text-slate-50">
-                Sentinel
-                <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-sky-300">
-                  SRE Agent
-                </span>
-                {isDemoPublic && (
-                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-300 ring-1 ring-amber-500/40">
-                    Public Demo Mode
-                  </span>
+    <div className="min-h-screen cs-canvas flex flex-col">
+      <TopUtilityBar
+        theme={theme}
+        onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+        helpOpen={helpDrawerOpen}
+        onToggleHelp={() => setHelpDrawerOpen((v) => !v)}
+        onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+        onOpenCommandPalette={() => setCommandOpen(true)}
+        authStatus={authStatus}
+        awsStatus={awsStatus}
+        awsError={awsError}
+        awsLiveConfigured={isAwsLiveMode()}
+        backendReachable={backendReachable}
+        apiBaseUrl={apiBaseUrl}
+        onNavigate={handleSelectPage}
+        onLogin={handleLogin}
+        onLogout={handleLogout}
+      />
+
+      <div className="flex flex-1 min-h-0">
+        <SidebarNav
+          activePage={activePage}
+          onSelectPage={handleSelectPage}
+          awsLiveActive={awsLiveActive}
+          collapsed={sidebarCollapsed}
+          onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+          mobileOpen={mobileSidebarOpen}
+          onCloseMobile={() => setMobileSidebarOpen(false)}
+          incidentCount={incidents.length}
+          pendingRemediationCount={pendingRemCount}
+        />
+
+        <main className="flex-1 min-w-0">
+          <div className="max-w-[1400px] mx-auto px-4 sm:px-6 py-5 space-y-5">
+            {/* Single Cloudscape Breadcrumb + Page Header Row */}
+            <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b cs-border">
+              <div className="min-w-0">
+                <div className="text-xs cs-text-muted flex items-center gap-1.5">
+                  <span>Sentinel</span>
+                  <span>/</span>
+                  <span className="cs-text-secondary font-medium">{currentNav.label}</span>
+                </div>
+                <div className="flex items-center gap-2 mt-1">
+                  <h1 className="text-xl sm:text-2xl font-semibold cs-text truncate">
+                    {currentNav.label}
+                  </h1>
+                  <button
+                    type="button"
+                    onClick={() => setHelpDrawerOpen(true)}
+                    className="text-xs text-sky-600 dark:text-sky-400 hover:underline font-medium shrink-0"
+                  >
+                    Info
+                  </button>
+                </div>
+                <p className="text-sm cs-text-muted mt-0.5">{currentNav.shortDesc}</p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {activePage !== "analyzer" && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectPage("analyzer")}
+                    className="h-9 px-3.5 rounded-md bg-amber-600 hover:bg-amber-700 dark:bg-[#ff9900] dark:hover:bg-amber-500 text-white dark:text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Analyze Repo &amp; Logs</span>
+                  </button>
                 )}
-              </h1>
-              <p className="text-xs text-slate-400">
-                Agentic Incident Response · Custom MCP · OpenTelemetry · HITL Approval
-              </p>
-            </div>
-          </div>
+              </div>
+            </header>
 
-          <nav className="flex flex-wrap items-center gap-2" aria-label="Main Tabs">
-            {authSession?.auth_enforced && (
-              isOperator ? (
+            {/* Single Dismissible Flashbar */}
+            {flashMessage && (
+              <div
+                role="status"
+                className={`rounded-md border px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs ${
+                  flashMessage.kind === "error"
+                    ? "border-rose-500/50 bg-rose-500/12 text-rose-700 dark:text-rose-200"
+                    : flashMessage.kind === "success"
+                      ? "border-emerald-500/50 bg-emerald-500/12 text-emerald-700 dark:text-emerald-200"
+                      : "border-sky-500/50 bg-sky-500/12 text-sky-700 dark:text-sky-200"
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  {flashMessage.kind === "error" ? (
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                  ) : flashMessage.kind === "success" ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <Info className="w-4 h-4 shrink-0" />
+                  )}
+                  <span className="break-words">{flashMessage.text}</span>
+                </div>
                 <button
                   type="button"
-                  onClick={() => void handleOperatorLogout()}
-                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-950/50 px-2.5 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-900/60"
+                  onClick={() => setFlashMessage(null)}
+                  aria-label="Dismiss notification"
+                  className="p-1 rounded hover:opacity-75 shrink-0"
                 >
-                  <Unlock className="h-3.5 w-3.5" />
-                  Operator ({authSession.actor})
-                  <LogOut className="ml-1 h-3 w-3" />
+                  <X className="w-3.5 h-3.5" />
                 </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setShowLoginModal(true)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-600 bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
-                >
-                  <Lock className="h-3.5 w-3.5 text-amber-400" />
-                  Operator Sign-In
-                </button>
-              )
+              </div>
             )}
-            <button
-              type="button"
-              onClick={() => setActiveTab("command")}
-              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                activeTab === "command"
-                  ? "bg-sky-600 text-white"
-                  : "border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
-              }`}
-            >
-              Incident Command &amp; Chaos
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab("aws");
-                void loadAwsData();
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                activeTab === "aws"
-                  ? "bg-sky-600 text-white"
-                  : "border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
-              }`}
-            >
-              <Cloud className="h-3.5 w-3.5" />
-              {!awsError &&
-              awsStatus?.provider === "aws" &&
-              awsStatus?.emulator === false &&
-              awsStatus?.healthy
-                ? "Live AWS Cloud"
-                : "AWS & LocalStack"}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab("remediation");
-                void loadSentinel2Data(selectedId);
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                activeTab === "remediation"
-                  ? "bg-sky-600 text-white"
-                  : "border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
-              }`}
-            >
-              <Wrench className="h-3.5 w-3.5" />
-              Remediation &amp; PRs
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab("execution");
-                void loadSentinel2Data(selectedId);
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                activeTab === "execution"
-                  ? "bg-sky-600 text-white"
-                  : "border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
-              }`}
-            >
-              <Cpu className="h-3.5 w-3.5" />
-              Execution Center
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab("postmortems");
-                void loadSentinel2Data(selectedId);
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                activeTab === "postmortems"
-                  ? "bg-sky-600 text-white"
-                  : "border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
-              }`}
-            >
-              <FileText className="h-3.5 w-3.5" />
-              Postmortems
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab("integrations");
-                void loadIntegrations();
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                activeTab === "integrations"
-                  ? "bg-sky-600 text-white"
-                  : "border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
-              }`}
-            >
-              <Plug className="h-3.5 w-3.5" />
-              Integrations
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab("evals");
-                void loadEvals();
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                activeTab === "evals"
-                  ? "bg-sky-600 text-white"
-                  : "border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
-              }`}
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              Eval Scorecard
-            </button>
-          </nav>
-        </div>
-      </header>
 
-      <main className="mx-auto max-w-7xl space-y-5 px-4 py-5">
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-2 text-[11px]">
-          <div className="flex flex-wrap items-center gap-2">
-            {!awsError &&
-            awsStatus?.provider === "aws" &&
-            awsStatus?.emulator === false &&
-            awsStatus?.healthy ? (
-              <>
-                <span className="rounded bg-emerald-500/20 px-2 py-0.5 font-bold uppercase text-emerald-300 ring-1 ring-emerald-500/40">
-                  LIVE AWS
-                </span>
-                <span className="rounded bg-sky-500/20 px-2 py-0.5 font-bold uppercase text-sky-300 ring-1 ring-sky-500/30">
-                  {awsStatus.iac_badge}
-                </span>
-              </>
-            ) : (
-              <>
-                <span className="rounded bg-indigo-500/20 px-2 py-0.5 font-bold uppercase text-indigo-300 ring-1 ring-indigo-500/30">
-                  {isAwsLiveMode() || awsError
-                    ? "LIVE AWS — UNAVAILABLE"
-                    : awsStatus?.is_static_snapshot || isStaticDemoActive()
-                    ? "STATIC DEMO"
-                    : "LOCALSTACK"}
-                </span>
-                <span className="rounded bg-amber-500/20 px-2 py-0.5 font-bold uppercase text-amber-300 ring-1 ring-amber-500/30">
-                  {awsStatus?.environment_badge ?? "LOCAL AWS EMULATION — NO AWS RESOURCES DEPLOYED"}
-                </span>
-                <span className="rounded bg-sky-500/20 px-2 py-0.5 font-bold uppercase text-sky-300 ring-1 ring-sky-500/30">
-                  {awsStatus?.iac_badge ?? "TERRAFORM — DEPLOYMENT CONFIGURATION VALIDATED"}
-                </span>
-              </>
+            {/* 10 Routed Console Pages */}
+            {activePage === "overview" && (
+              <OverviewQuickstartPage
+                quickstart={quickstart}
+                incidents={incidents}
+                selectedId={selectedId}
+                remediations={remediations}
+                evalReport={evalReport}
+                awsStatus={awsStatus}
+                backendReachable={backendReachable}
+                onSelectIncident={(id) => {
+                  setSelectedId(id);
+                  void loadIncidentDetail(id);
+                }}
+                onNavigate={handleSelectPage}
+              />
             )}
-          </div>
-          {!awsError && awsStatus?.provider === "aws" && awsStatus?.healthy ? (
-            <span className="text-emerald-300">
-              Live Region: {awsStatus.region ?? "us-east-1"} · Account:{" "}
-              {awsStatus.masked_account_id ?? "****"}
-            </span>
-          ) : (
-            isStaticDemoActive() &&
-            !isAwsLiveMode() && (
-              <span className="text-slate-400">
-                Cloudflare Pages Static Mode (No live backend attached · Zero AWS spend)
-              </span>
-            )
-          )}
-        </div>
 
-        {isDemoPublic && (
-          <div className="rounded-xl border border-amber-500/30 bg-amber-950/30 px-4 py-2.5 text-xs text-amber-100">
-            <span className="font-semibold text-amber-300">Interactive Public Portfolio Demo:</span>{" "}
-            Visitors can browse seeded incidents, simulate predefined workflows, inspect grounded RCA &amp;
-            proposed diffs, generate demo postmortems, and inspect benchmarks.{" "}
-            {isOperator
-              ? "Operator session active — authenticated HITL actions unlocked."
-              : "Real remediation execution, approvals, draft PRs, and environment secrets remain locked to authenticated operators."}
-          </div>
-        )}
+            {activePage === "incidents" && (
+              <div className="space-y-4">
+                {demoScenarios.length > 0 && (
+                  <div className="cs-card px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="cs-text-secondary">
+                      Test incident workflows anytime or connect your own GitHub repo in Repo &amp; Log Analyzer:
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        aria-label="Load Sample Scenario"
+                        defaultValue=""
+                        disabled={busySentinel2}
+                        onChange={(e) => {
+                          if (e.target.value) {
+                            void handleTriggerSample(e.target.value);
+                            e.target.value = "";
+                          }
+                        }}
+                        className="h-8 px-2.5 rounded cs-input text-xs max-w-full w-full sm:w-auto"
+                      >
+                        <option value="">Load Sample Template...</option>
+                        {demoScenarios.map((sc) => (
+                          <option key={sc.scenario_id} value={sc.scenario_id}>
+                            {sc.title} ({sc.severity})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
 
-        {showLoginModal && (
-          <form
-            onSubmit={(e) => void handleOperatorLogin(e)}
-            className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-700 bg-slate-900 p-4 text-xs"
-          >
-            <div>
-              <label className="mb-1 block text-slate-400">Operator Actor</label>
-              <input
-                type="text"
-                value={loginActor}
-                onChange={(e) => setLoginActor(e.target.value)}
-                className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-              />
-            </div>
-            <div className="min-w-[240px] flex-1">
-              <label className="mb-1 block text-slate-400">Operator Token</label>
-              <input
-                type="password"
-                value={loginToken}
-                onChange={(e) => setLoginToken(e.target.value)}
-                placeholder="Enter OPERATOR_AUTH_TOKEN"
-                className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-              />
-            </div>
-            <button
-              type="submit"
-              className="rounded-lg bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-500"
-            >
-              Sign In
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowLoginModal(false)}
-              className="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300 hover:bg-slate-800"
-            >
-              Cancel
-            </button>
-          </form>
-        )}
-
-        {errorBanner && (
-          <div
-            role="alert"
-            className="flex items-center justify-between rounded-lg border border-rose-500/50 bg-rose-950/50 px-4 py-2 text-xs text-rose-200"
-          >
-            <span>{errorBanner}</span>
-            <button
-              type="button"
-              onClick={() => setErrorBanner(null)}
-              className="ml-4 font-semibold underline"
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
-
-        {activeTab === "command" ? (
-          <>
-            {isDemoPublic && demoScenarios.length > 0 ? (
-              <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-                <div className="mb-3 flex items-center justify-between">
-                  <div>
-                    <h2 className="text-sm font-semibold text-slate-100">
-                      Simulated Demo Incident Launcher
-                    </h2>
-                    <p className="text-xs text-slate-400">
-                      Trigger deterministic portfolio scenarios (zero paid LLM spend, zero live infra mutation).
-                    </p>
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+                  <div className="lg:col-span-5 min-w-0">
+                    <LiveInvestigationView
+                      incidents={incidents}
+                      selectedId={selectedId}
+                      selectedDetail={selectedDetail}
+                      liveEvents={liveEvents}
+                      onSelectIncident={(id) => {
+                        setSelectedId(id);
+                        void loadIncidentDetail(id);
+                      }}
+                    />
+                  </div>
+                  <div className="lg:col-span-7 min-w-0">
+                    <TriageReportGate
+                      detail={selectedDetail}
+                      submittingDecision={submittingDecision}
+                      onApprove={(id, actor, comment) => void handleApprove(id, actor, comment)}
+                      onReject={(id, actor, comment) => void handleReject(id, actor, comment)}
+                    />
                   </div>
                 </div>
-                <div className="grid gap-3 md:grid-cols-3">
-                  {demoScenarios.map((scen) => (
-                    <div
-                      key={scen.scenario_id}
-                      className="flex flex-col justify-between rounded-lg border border-slate-800 bg-slate-950/70 p-3"
-                    >
-                      <div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-sky-300">{scen.service}</span>
-                          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-slate-300">
-                            {scen.severity}
-                          </span>
-                        </div>
-                        <p className="mt-1 text-xs font-medium text-slate-100">{scen.title}</p>
-                        <p className="mt-1 text-[11px] text-slate-400">{scen.description}</p>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={busyDemoId !== null}
-                        onClick={() => void handleTriggerDemo(scen.scenario_id)}
-                        className="mt-3 inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
-                      >
-                        <Play className="h-3.5 w-3.5" />
-                        {busyDemoId === scen.scenario_id ? "Simulating..." : "Simulate Incident"}
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </section>
-            ) : (
+              </div>
+            )}
+
+            {activePage === "analyzer" && (
+              <RepoLogAnalyzerPage
+                activeRepo={activeRepo}
+                connectedRepos={connectedRepos}
+                onInspectRepo={handleInspectRepo}
+                onAnalyzeIncident={handleAnalyzeCustomIncident}
+                onNavigate={handleSelectPage}
+              />
+            )}
+
+            {activePage === "chaos" && (
               <ChaosControlPanel
                 chaosStatus={chaosStatus}
                 busyFault={busyFault}
-                onInjectFault={(fid) => void handleInjectFault(fid)}
-                onResetAll={() => void handleResetAll()}
-                onToggleTraffic={(en, md) => void handleToggleTraffic(en, md)}
+                onInjectFault={(faultId) => void handleInjectFault(faultId)}
+                onResetAll={() => void handleResetChaos()}
+                onToggleTraffic={(enabled, mode) => void handleToggleTraffic(enabled, mode)}
               />
             )}
-            <LiveInvestigationView
-              incidents={incidents}
-              selectedId={selectedId}
-              selectedDetail={selectedDetail}
-              liveEvents={liveEvents}
-              onSelectIncident={(id) => setSelectedId(id)}
-            />
-            <TriageReportGate
-              detail={selectedDetail}
-              submittingDecision={submittingDecision}
-              onApprove={(id, actor, cmt) => void handleApprove(id, actor, cmt)}
-              onReject={(id, actor, cmt) => void handleReject(id, actor, cmt)}
-            />
-          </>
-        ) : activeTab === "aws" ? (
-          <AwsArchitectureTab
-            awsStatus={awsStatus}
-            s3Data={awsS3}
-            sqsData={awsSqs}
-            snsData={awsSns}
-            ddbData={awsDdb}
-            iamData={awsIam}
-            cwData={awsCw}
-            lambdaStatusData={awsLambdaStatus}
-            awsError={awsError}
-            isStaticMode={isStaticDemoActive()}
-            isLiveModeConfigured={isAwsLiveMode()}
-            loading={loadingAws}
-            onRefresh={() => void loadAwsData()}
-            onRunPipeline={async (sid) => (api.runAwsPipeline ? await api.runAwsPipeline(sid) : null)}
-            onSimulateDlq={async () => (api.simulateAwsDlq ? await api.simulateAwsDlq() : null)}
-            onInvokeLambda={async (sid, forceErr) =>
-              api.invokeAwsLambda ? await api.invokeAwsLambda(sid, forceErr) : null
-            }
-            onFetchS3Object={async (key) =>
-              api.getAwsS3Object ? await api.getAwsS3Object(key) : null
-            }
-          />
-        ) : activeTab === "remediation" ? (
-          <RemediationCenterTab
-            selectedIncident={selectedIncidentSummary}
-            remediations={remediations}
-            prs={prs}
-            busy={busySentinel2}
-            onGenerate={(incidentId, remType) =>
-              void withBusyAction("Generate remediation", async () => {
-                await api.generateRemediation?.(incidentId, remType);
-              })
-            }
-            onApprove={(proposalId, actor, comment, hash) =>
-              void withBusyAction("Approve remediation", async () => {
-                await api.approveRemediation?.(proposalId, {
-                  actor,
-                  comment,
-                  expected_proposal_hash: hash,
-                });
-              })
-            }
-            onReject={(proposalId, actor, comment, hash) =>
-              void withBusyAction("Reject remediation", async () => {
-                await api.rejectRemediation?.(proposalId, {
-                  actor,
-                  comment,
-                  expected_proposal_hash: hash,
-                });
-              })
-            }
-            onCreatePR={(proposalId, repo, baseBranch, actor) =>
-              void withBusyAction("Create GitHub Draft PR", async () => {
-                await api.createGitHubDraftPR?.(proposalId, {
-                  repo: repo || undefined,
-                  base_branch: baseBranch || undefined,
-                  actor,
-                });
-              })
-            }
-          />
-        ) : activeTab === "execution" ? (
-          <ExecutionCenterTab
-            selectedIncident={selectedIncidentSummary}
-            executions={executions}
-            k8sState={k8sState}
-            busy={busySentinel2}
-            onPropose={(body) =>
-              void withBusyAction("Propose execution", async () => {
-                await api.proposeExecution?.(body);
-              })
-            }
-            onApprove={(executionId, actor, reason, hash) =>
-              void withBusyAction("Approve execution", async () => {
-                await api.approveExecution?.(executionId, {
-                  actor,
-                  reason,
-                  expected_action_hash: hash,
-                });
-              })
-            }
-            onReject={(executionId, actor, reason) =>
-              void withBusyAction("Reject execution", async () => {
-                await api.rejectExecution?.(executionId, { actor, reason });
-              })
-            }
-            onExecute={(executionId) =>
-              void withBusyAction("Execute remediation", async () => {
-                await api.runExecution?.(executionId);
-              })
-            }
-          />
-        ) : activeTab === "postmortems" ? (
-          <PostmortemCenterTab
-            selectedIncident={selectedIncidentSummary}
-            postmortems={postmortems}
-            analytics={pmAnalytics}
-            busy={busySentinel2}
-            onGenerate={(incidentId) =>
-              void withBusyAction("Generate postmortem", async () => {
-                const inc = incidents.find((i) => i.incident_id === incidentId);
-                if (isDemoPublic && (inc?.is_simulated || incidentId.startsWith("demo-")) && api.generateDemoPostmortem) {
-                  await api.generateDemoPostmortem(incidentId);
-                } else {
-                  await api.generatePostmortem?.(incidentId);
+
+            {activePage === "remediation" && (
+              <RemediationCenterTab
+                selectedIncident={selectedIncidentSummary}
+                remediations={remediations}
+                prs={prs}
+                busy={busySentinel2}
+                onGenerate={(incidentId, remType) =>
+                  void withBusyAction("Generate remediation", async () => {
+                    await api.generateRemediation?.(incidentId, remType);
+                  })
                 }
-              })
-            }
-            exportUrl={(incidentId, fmt) =>
-              api.postmortemExportUrl?.(incidentId, fmt) ??
-              `/api/sentinel/incidents/${incidentId}/postmortem/export?format=${fmt}`
-            }
-          />
-        ) : activeTab === "integrations" ? (
-          <IntegrationsTab
-            data={integrationsData}
-            loading={loadingIntegrations}
-            onRefresh={() => void loadIntegrations()}
-          />
-        ) : (
-          <EvalScorecardTab
-            evalReport={evalReport}
-            benchmarkReport={benchmarkReport}
-            benchmarkHistory={benchmarkHistory}
-            loading={loadingEvals}
-            onRefresh={() => void loadEvals()}
-          />
-        )}
-      </main>
+                onApprove={(proposalId, actor, comment, hash) =>
+                  void withBusyAction("Approve remediation", async () => {
+                    await api.approveRemediation?.(proposalId, {
+                      actor,
+                      comment,
+                      expected_proposal_hash: hash,
+                    });
+                  })
+                }
+                onReject={(proposalId, actor, comment, hash) =>
+                  void withBusyAction("Reject remediation", async () => {
+                    await api.rejectRemediation?.(proposalId, {
+                      actor,
+                      comment,
+                      expected_proposal_hash: hash,
+                    });
+                  })
+                }
+                onCreatePR={(proposalId, repo, baseBranch, actor) =>
+                  void withBusyAction("Create GitHub Draft PR", async () => {
+                    await api.createGitHubDraftPR?.(proposalId, {
+                      repo: repo || undefined,
+                      base_branch: baseBranch || undefined,
+                      actor,
+                    });
+                  })
+                }
+              />
+            )}
+
+            {activePage === "execution" && (
+              <ExecutionCenterTab
+                selectedIncident={selectedIncidentSummary}
+                executions={executions}
+                k8sState={k8sState}
+                busy={busySentinel2}
+                onPropose={(body) =>
+                  void withBusyAction("Propose execution", async () => {
+                    await api.proposeExecution?.(body);
+                  })
+                }
+                onApprove={(executionId, actor, reason, hash) =>
+                  void withBusyAction("Approve execution", async () => {
+                    await api.approveExecution?.(executionId, {
+                      actor,
+                      reason,
+                      expected_action_hash: hash,
+                    });
+                  })
+                }
+                onReject={(executionId, actor, reason) =>
+                  void withBusyAction("Reject execution", async () => {
+                    await api.rejectExecution?.(executionId, { actor, reason });
+                  })
+                }
+                onExecute={(executionId) =>
+                  void withBusyAction("Execute remediation", async () => {
+                    await api.runExecution?.(executionId);
+                  })
+                }
+              />
+            )}
+
+            {activePage === "aws" && (
+              <AwsArchitectureTab
+                awsStatus={awsStatus}
+                s3Data={awsS3Data}
+                sqsData={awsSqsData}
+                snsData={awsSnsData}
+                ddbData={awsDdbData}
+                iamData={awsIamData}
+                cwData={awsCwData}
+                lambdaStatusData={awsLambdaData}
+                awsError={awsError}
+                isStaticMode={isServerlessMode}
+                isLiveModeConfigured={isAwsLiveMode()}
+                loading={loadingAws}
+                onRefresh={() => void loadAwsData()}
+                onRunPipeline={async (sid) => {
+                  const res = await (api.runAwsPipeline?.(sid) ?? Promise.resolve(null));
+                  syncLocalWorkspaceSignals();
+                  return res;
+                }}
+                onSimulateDlq={async () =>
+                  await (api.simulateAwsDlq?.() ?? Promise.resolve(null))
+                }
+                onInvokeLambda={async (sid, forceErr) =>
+                  await (api.invokeAwsLambda?.(sid, forceErr) ?? Promise.resolve(null))
+                }
+                onFetchS3Object={async (key) =>
+                  await (api.getAwsS3Object?.(key) ?? Promise.resolve(null))
+                }
+              />
+            )}
+
+            {activePage === "postmortems" && (
+              <PostmortemCenterTab
+                selectedIncident={selectedIncidentSummary}
+                postmortems={postmortems}
+                analytics={pmAnalytics}
+                busy={busySentinel2}
+                serverlessMode={isServerlessMode}
+                onDownloadClient={(pm, fmt) =>
+                  (api.downloadPostmortemClient ?? sentinelApi.downloadPostmortemClient)(pm, fmt)
+                }
+                onGenerate={(incidentId) =>
+                  void withBusyAction("Generate postmortem", async () => {
+                    const inc = incidents.find((i) => i.incident_id === incidentId);
+                    if (
+                      inc?.is_simulated &&
+                      api.generateDemoPostmortem
+                    ) {
+                      await api.generateDemoPostmortem(incidentId);
+                    } else {
+                      await api.generatePostmortem?.(incidentId);
+                    }
+                  })
+                }
+                exportUrl={(incidentId, fmt) =>
+                  api.postmortemExportUrl?.(incidentId, fmt) ??
+                  `/api/sentinel/incidents/${incidentId}/postmortem/export?format=${fmt}`
+                }
+              />
+            )}
+
+            {activePage === "evals" && (
+              <EvalScorecardTab
+                evalReport={evalReport}
+                benchmarkReport={benchmarkReport}
+                benchmarkHistory={benchmarkHistory}
+                loading={loadingEvals}
+                onRefresh={() => void loadEvals()}
+              />
+            )}
+
+            {activePage === "integrations" && (
+              <IntegrationsTab
+                data={integrationsData}
+                loading={loadingIntegrations}
+                onRefresh={() => void loadIntegrations()}
+                backendReachable={backendReachable}
+                onConfigureBackend={async (url) => {
+                  const res = await configureBackendApiUrl(url);
+                  setBackendReachable(res.reachable);
+                  setApiBaseUrl(res.baseUrl);
+                  await refreshAll();
+                  return res;
+                }}
+                onTestChannel={async (channel, hint) => {
+                  await (api.testNotificationChannel ?? sentinelApi.testNotificationChannel)(
+                    channel,
+                    hint,
+                  );
+                  await loadIntegrations();
+                }}
+                onResetWorkspace={() => {
+                  (api.resetSandboxWorkspace ?? sentinelApi.resetSandboxWorkspace)();
+                  setSelectedId(null);
+                  void refreshAll();
+                }}
+              />
+            )}
+          </div>
+        </main>
+
+        <HelpDrawer
+          open={helpDrawerOpen}
+          activePage={activePage}
+          onClose={() => setHelpDrawerOpen(false)}
+        />
+      </div>
+
+      <CommandPalette
+        open={commandOpen}
+        onClose={() => setCommandOpen(false)}
+        awsLiveActive={awsLiveActive}
+        incidents={incidents}
+        onNavigate={handleSelectPage}
+        onSelectIncident={(id) => {
+          setSelectedId(id);
+          void loadIncidentDetail(id);
+        }}
+      />
     </div>
   );
 };

@@ -30,24 +30,32 @@ from sentinel_agent.llm_provider import LLMProvider
 from sentinel_agent.mcp_client import MCPManagerFactory
 from sentinel_agent.postmortems import PostmortemGenerator
 from sentinel_agent.remediation import RemediationEngine
+from sentinel_agent.remediation.worktree import validate_github_repo_url
 from sentinel_agent.routes_aws import build_aws_router
 from sentinel_agent.routes_execution import build_execution_router
 from sentinel_agent.routes_integrations import build_integrations_router
 from sentinel_agent.routes_postmortems import build_postmortems_router
+from sentinel_agent.sanitizer import detect_injection_attempts, sanitize_untrusted_text
 from sentinel_agent.schemas import (
+    AlertItem,
     AlertmanagerWebhookPayload,
     ApprovalDecisionRequest,
     AuditEvent,
     AuthLoginRequest,
     AuthSessionStatus,
+    CustomTriageRequest,
     DemoScenarioSpec,
+    EvidenceCitation,
     IncidentDetailResponse,
     IncidentRecord,
+    IncidentReport,
     IncidentSummary,
     PostmortemRecord,
+    RecommendedAction,
     RemediationDecisionRequest,
     RemediationProposal,
     RemediationRequest,
+    RootCauseCategory,
     RunnerFailureWebhookPayload,
 )
 from sentinel_agent.security import (
@@ -78,6 +86,129 @@ def _configure_logging() -> None:
         sentinel_logger.addHandler(handler)
 
 
+_CUSTOM_TRIAGE_RULES: tuple[
+    tuple[RootCauseCategory, RecommendedAction, tuple[str, ...], str, str],
+    ...,
+] = (
+    (
+        "db_pool_exhaustion",
+        "scale_or_tune",
+        (
+            "pool",
+            "max_overflow",
+            "too many clients",
+            "remaining connection slots",
+            "connection pool",
+        ),
+        "Increase connection pool size/overflow bounds and enforce statement/acquire timeouts.",
+        (
+            "--- a/{target}\n+++ b/{target}\n@@ -1,3 +1,4 @@\n"
+            "-POOL_SIZE = 3\n+POOL_SIZE = 20\n+POOL_TIMEOUT_SECONDS = 5.0"
+        ),
+    ),
+    (
+        "n_plus_one_query",
+        "apply_patch",
+        ("n+1", "slow query", "query count", "select ", "joinedload", "eager load"),
+        "Batch or eager-load related records instead of querying per-item inside a loop.",
+        (
+            "--- a/{target}\n+++ b/{target}\n@@ -1,3 +1,3 @@\n"
+            "-for item in items: fetch_detail(item.id)\n"
+            "+details = fetch_details_bulk([item.id for item in items])"
+        ),
+    ),
+    (
+        "memory_leak_pressure",
+        "apply_patch",
+        ("out of memory", "oomkilled", "memoryerror", "heap", "gc overhead", "oom"),
+        "Bound in-memory caches/buffers with eviction and explicit cleanup on exit.",
+        (
+            "--- a/{target}\n+++ b/{target}\n@@ -1,2 +1,3 @@\n"
+            "-_cache = {}\n+from functools import lru_cache\n+_cache_max_entries = 1024"
+        ),
+    ),
+    (
+        "downstream_latency_spike",
+        "scale_or_tune",
+        (
+            "429",
+            "rate limit",
+            "504",
+            "502",
+            "etimedout",
+            "econnreset",
+            "timeout",
+            "connection refused",
+        ),
+        "Add bounded timeouts, jittered exponential backoff, and circuit-breaker guardrails.",
+        (
+            "--- a/{target}\n+++ b/{target}\n@@ -1,2 +1,3 @@\n"
+            "-response = client.get(url)\n"
+            "+response = client.get(url, timeout=5.0)  # + bounded retry with jitter"
+        ),
+    ),
+    (
+        "bad_config_env",
+        "rollback_config",
+        (
+            "keyerror",
+            "environ",
+            "missing env",
+            "undefined variable",
+            "config",
+            "unauthorized",
+            "secret",
+        ),
+        "Validate required configuration keys at startup and restore known-good config defaults.",
+        (
+            "--- a/{target}\n+++ b/{target}\n@@ -1,2 +1,3 @@\n"
+            "-value = os.environ[KEY]\n"
+            "+value = os.getenv(KEY) or raise RuntimeError(f'Missing required config: {KEY}')"
+        ),
+    ),
+    (
+        "code_regression",
+        "apply_patch",
+        (
+            "typeerror",
+            "referenceerror",
+            "attributeerror",
+            "assertionerror",
+            "syntaxerror",
+            "traceback",
+            "exception",
+        ),
+        "Guard against unexpected None/undefined inputs and add a targeted regression test.",
+        (
+            "--- a/{target}\n+++ b/{target}\n@@ -1,2 +1,3 @@\n"
+            "-return payload.strip()\n"
+            "+if payload is None: raise ValueError('Expected non-null payload')\n"
+            "+return payload.strip()"
+        ),
+    ),
+)
+
+
+def _classify_custom_logs(
+    sanitized_logs: str,
+    target_file: str,
+) -> tuple[RootCauseCategory, RecommendedAction, str, str]:
+    """Deterministically classify log/stack-trace signatures into Sentinel categories."""
+    lowered = sanitized_logs.lower()
+    for category, action, keywords, summary, diff_tpl in _CUSTOM_TRIAGE_RULES:
+        if any(kw in lowered for kw in keywords):
+            return category, action, summary, diff_tpl.format(target=target_file)
+    return (
+        "unknown",
+        "apply_patch",
+        "Inspect captured trace and attach a failing regression test before patching.",
+        (
+            f"--- a/{target_file}\n+++ b/{target_file}\n@@ -1 +1 @@\n"
+            "# Add diagnostic logging and input guard for captured failure."
+        ),
+    )
+
+
 def create_app(
     settings: Settings | None = None,
     provider: LLMProvider | None = None,
@@ -91,7 +222,7 @@ def create_app(
     broker = EventBroker()
     dedup = AlertDeduplicator(cooldown_seconds=cfg.dedup_cooldown_seconds)
     remediation_engine = RemediationEngine(
-        repo_root=Path(cfg.repo_root),
+        repo_root=cfg.effective_repo_root,
         test_timeout_seconds=cfg.remediation_test_timeout_seconds,
     )
     postmortem_generator = PostmortemGenerator(export_dir=Path(cfg.postmortem_export_dir))
@@ -656,6 +787,140 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
         return store.list_audit_events(incident_id)
 
+    @app.post("/incidents/analyze", response_model=IncidentDetailResponse)
+    async def analyze_custom_incident(
+        payload: CustomTriageRequest,
+        request: Request,
+    ) -> IncidentDetailResponse:
+        """Analyze user-supplied logs/traces against an optional custom GitHub repo or path."""
+        op_actor = require_operator(request, cfg)
+        validated_repo_url = ""
+        if payload.repo_url and payload.repo_url.strip():
+            try:
+                validated_repo_url = validate_github_repo_url(payload.repo_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        validated_repo_path = ""
+        if payload.repo_path and payload.repo_path.strip():
+            resolved = Path(payload.repo_path.strip()).expanduser().resolve()
+            if not resolved.exists() or not resolved.is_dir():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Target local repository path does not exist or is not a directory.",
+                )
+            validated_repo_path = str(resolved)
+
+        clean_file_path = ""
+        if payload.file_path and payload.file_path.strip():
+            raw_fp = payload.file_path.strip().replace("\\", "/")
+            if (
+                "\x00" in raw_fp
+                or raw_fp.startswith("/")
+                or ":" in raw_fp
+                or ".." in raw_fp.split("/")
+            ):
+                raise HTTPException(status_code=400, detail="Invalid relative file_path.")
+            clean_file_path = raw_fp
+
+        injection_hits = detect_injection_attempts(payload.logs_or_trace)
+        sanitized_logs = sanitize_untrusted_text(payload.logs_or_trace, max_len=16000)
+        warnings: list[str] = []
+        if injection_hits:
+            warnings.append(
+                f"Prompt-injection patterns redacted ({len(injection_hits)} match(es))."
+            )
+
+        category, action, remediation_summary, diff_hint = _classify_custom_logs(
+            sanitized_logs, clean_file_path or "runtime-logs"
+        )
+        incident_id = f"inc-custom-{uuid.uuid4().hex[:8]}"
+        repo_label = validated_repo_url or validated_repo_path or str(cfg.effective_repo_root)
+        cited_target = clean_file_path or "runtime-logs"
+        digest_source = f"{payload.service}:{payload.title}:{sanitized_logs[:1000]}"
+        fingerprint = f"custom-{hashlib.sha256(digest_source.encode('utf-8')).hexdigest()[:16]}"
+
+        report = IncidentReport(
+            incident_id=incident_id,
+            root_cause_category=category,
+            severity=payload.severity,
+            is_false_positive=False,
+            affected_service=payload.service.strip(),
+            title=payload.title.strip(),
+            summary=(
+                f"Analyzed custom log payload for '{payload.service.strip()}' "
+                f"against {repo_label}. Classified pattern: {category}."
+            ),
+            root_cause_explanation=(
+                f"Matched {category} telemetry signatures inside the submitted logs/trace "
+                f"(target: {cited_target}). First diagnostic line: "
+                f"{sanitized_logs.splitlines()[0][:180] if sanitized_logs.splitlines() else 'N/A'}"
+            ),
+            confidence=0.84 if category != "unknown" else 0.58,
+            cited_trace_ids=[],
+            cited_files=[cited_target],
+            runbook_used=f"runbook/{category}.md",
+            evidence=[
+                EvidenceCitation(
+                    kind="trace",
+                    source="custom_log_payload",
+                    reference=cited_target,
+                    summary=sanitized_logs[:240],
+                )
+            ],
+            remediation_summary=remediation_summary,
+            remediation_diff=diff_hint,
+            recommended_action=action,
+            grounding_score=0.9 if clean_file_path else 0.78,
+            grounding_issues=(
+                [] if clean_file_path else ["Using log-only context (no file attached)."]
+            ),
+        )
+
+        record = IncidentRecord(
+            incident_id=incident_id,
+            fingerprint=fingerprint,
+            alert_name=payload.title.strip(),
+            service=payload.service.strip(),
+            status="awaiting_approval",
+            occurrence_count=1,
+            alerts=[
+                AlertItem(
+                    status="firing",
+                    labels={
+                        "alertname": payload.title.strip(),
+                        "service": payload.service.strip(),
+                        "severity": payload.severity,
+                        "repo": repo_label,
+                    },
+                    annotations={"summary": payload.title.strip()},
+                )
+            ],
+            tool_traces=[],
+            report=report,
+            warnings=warnings,
+            source_type="alertmanager",
+            is_simulated=False,
+        )
+        saved = store.create_incident(record)
+        store.append_audit_event(
+            incident_id=saved.incident_id,
+            actor=op_actor,
+            action="incident.analyzed",
+            detail=f"Custom triage for {saved.service} ({category}) targeting {repo_label}",
+        )
+        if broker is not None:
+            broker.publish(
+                saved.incident_id,
+                "incident.analyzed",
+                {"incident_id": saved.incident_id, "category": category, "service": saved.service},
+            )
+        return IncidentDetailResponse(
+            incident=saved,
+            jaeger_trace_urls={},
+            audit_events=store.list_audit_events(saved.incident_id),
+        )
+
     @app.post("/incidents/{incident_id}/remediate", response_model=RemediationProposal)
     async def remediate_incident(
         incident_id: str,
@@ -672,9 +937,15 @@ def create_app(
                 remediation_engine.propose_remediation,
                 record,
                 req.remediation_type,
+                repo_path=req.repo_path,
+                repo_url=req.repo_url,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            msg = str(exc)
+            lowered = msg.lower()
+            bad_repo_tokens = ("github", "repository path", "invalid", "must point")
+            status_code = 400 if any(tok in lowered for tok in bad_repo_tokens) else 409
+            raise HTTPException(status_code=status_code, detail=msg) from exc
 
         store.save_remediation(proposal)
         store.append_audit_event(

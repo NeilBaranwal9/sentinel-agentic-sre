@@ -1,5 +1,5 @@
 import React from "react";
-import { Activity, AlertTriangle, Database, Flame, HardDrive, RotateCcw, Zap } from "lucide-react";
+import { Activity, Flame, Play, RotateCcw, Square, Zap } from "lucide-react";
 import type { ChaosStatusResponse } from "../types/api";
 
 interface FaultDefinition {
@@ -7,51 +7,44 @@ interface FaultDefinition {
   label: string;
   target: string;
   description: string;
-  icon: React.ReactNode;
 }
 
-const FAULTS: FaultDefinition[] = [
+const FAULT_CARDS: FaultDefinition[] = [
   {
     id: "db_pool_exhaustion",
     label: "DB Pool Exhaustion",
     target: "order-service",
-    description: "Exhausts QueuePool (pool_size=3, overflow=2) with leaked checkouts",
-    icon: <Database className="h-4 w-4 text-rose-400" />,
+    description: "Exhausts SQLAlchemy QueuePool (max=5) causing HTTP 500 timeout spikes.",
   },
   {
     id: "downstream_latency_spike",
     label: "Downstream Latency Spike",
     target: "inventory-service",
-    description: "Injects 3.5s downstream delay in inventory POST /reserve",
-    icon: <Activity className="h-4 w-4 text-amber-400" />,
+    description: "Adds ~2.6s latency delay to inventory reserve calls (gateway timeout).",
   },
   {
     id: "bad_config_env",
     label: "Bad Config Deployment",
     target: "order-service",
-    description: "Applies malformed tax_rate forcing pricing.py ValueError",
-    icon: <AlertTriangle className="h-4 w-4 text-rose-400" />,
+    description: "Sets bad tax rate override & invalid upstream endpoint URL.",
   },
   {
     id: "memory_leak_pressure",
     label: "Memory Leak Pressure",
     target: "order-service",
-    description: "Retains 5MB memory buffers per order past 15MB threshold",
-    icon: <HardDrive className="h-4 w-4 text-orange-400" />,
+    description: "Retains 5MB memory buffers per order past 15MB threshold.",
   },
   {
     id: "n_plus_one_query",
     label: "N+1 SQL Regression",
-    target: "order-service",
-    description: "Executes 40 sequential catalog SELECT queries per checkout",
-    icon: <Flame className="h-4 w-4 text-amber-400" />,
+    target: "inventory-service",
+    description: "Triggers redundant per-item SQL lookups with span db.n_plus_one=true.",
   },
   {
     id: "false_positive_traffic_burst",
-    label: "False Positive Traffic Burst",
-    target: "api-gateway",
-    description: "Healthy synthetic burst tagged X-Load-Test (<2% errors)",
-    icon: <Zap className="h-4 w-4 text-cyan-400" />,
+    label: "Benign Traffic Burst (False Positive)",
+    target: "gateway",
+    description: "Runs high-RPS load against healthy endpoints to validate false-positive filtering.",
   },
 ];
 
@@ -95,95 +88,93 @@ export const ChaosControlPanel: React.FC<Props> = ({
   const requestsSent = chaosStatus?.traffic?.requests_sent ?? 0;
 
   return (
-    <section
-      aria-label="Chaos Control Panel"
-      className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 shadow-lg"
-    >
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-semibold text-slate-100">
-            Chaos Control Panel &amp; Traffic Generator
-          </h2>
-          <p className="text-xs text-slate-400">
-            Inject live faults into demo microservices or toggle synthetic checkout traffic.
-          </p>
+    <section aria-label="Chaos Control Center" className="cs-card p-4 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b cs-border pb-3">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-8 w-8 items-center justify-center rounded-md bg-rose-500/15 text-rose-500 dark:text-rose-400">
+            <Flame className="h-4 w-4" />
+          </div>
+          <div>
+            <h2 className="text-sm font-semibold cs-text">Chaos Control Center</h2>
+            <p className="text-xs cs-text-muted">
+              Inject controlled failure modes into sandbox services and trigger traffic bursts.
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-2 rounded-md cs-raised px-3 py-1.5 text-xs">
+            <Activity className="h-3.5 w-3.5 text-sky-500" />
+            <span className="cs-text-secondary">
+              Traffic:{" "}
+              <strong className={trafficEnabled ? "text-emerald-600 dark:text-emerald-400" : "cs-text-muted"}>
+                {trafficEnabled ? trafficMode.toUpperCase() : "PAUSED"}
+              </strong>
+            </span>
+            <span className="font-mono text-xs cs-text-muted tabular-nums">({requestsSent} reqs)</span>
+          </div>
+
           <button
             type="button"
-            disabled={busyFault !== null}
-            onClick={() => onToggleTraffic(!trafficEnabled, trafficMode)}
-            className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-              trafficEnabled
-                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
-                : "border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
-            }`}
+            onClick={() => onToggleTraffic(!trafficEnabled, trafficEnabled ? "normal" : "burst")}
+            disabled={busyFault === "traffic"}
+            className="h-8 inline-flex items-center gap-1.5 rounded-md cs-raised px-3 text-xs font-medium cs-text hover:opacity-90 disabled:opacity-50"
           >
-            {trafficEnabled ? `Traffic ON (${trafficMode})` : "Start Normal Traffic"}
+            {trafficEnabled ? <Square className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+            {trafficEnabled ? "Stop Load" : "Start Burst Load"}
           </button>
 
-          {trafficEnabled && (
-            <button
-              type="button"
-              disabled={busyFault !== null}
-              onClick={() =>
-                onToggleTraffic(true, trafficMode === "burst" ? "normal" : "burst")
-              }
-              className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25"
-            >
-              Switch to {trafficMode === "burst" ? "Normal" : "Burst"} Mode
-            </button>
-          )}
-
-          <span className="rounded-md bg-slate-800 px-2.5 py-1 font-mono text-xs text-slate-300">
-            Reqs: {requestsSent}
-          </span>
-
           <button
             type="button"
-            disabled={busyFault !== null}
             onClick={onResetAll}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700"
+            disabled={busyFault === "reset"}
+            className="h-8 inline-flex items-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 px-3 text-xs font-semibold text-white disabled:opacity-50"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            Reset All Faults
+            {busyFault === "reset" ? "Resetting..." : "Reset All Faults"}
           </button>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        {FAULTS.map((fault) => {
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+        {FAULT_CARDS.map((fault) => {
           const active = isFaultActive(chaosStatus, fault.id);
+          const loading = busyFault === fault.id;
           return (
-            <button
+            <div
               key={fault.id}
-              type="button"
-              disabled={busyFault !== null}
-              onClick={() => onInjectFault(fault.id)}
-              className={`flex flex-col items-start rounded-lg border p-3 text-left transition ${
-                active
-                  ? "border-rose-500/70 bg-rose-950/35 ring-1 ring-rose-500/40"
-                  : "border-slate-800 bg-slate-950/60 hover:border-slate-600 hover:bg-slate-800/70"
+              className={`rounded-md p-3.5 transition-colors flex flex-col justify-between gap-3 ${
+                active ? "bg-rose-500/12 ring-1 ring-inset ring-rose-500/40" : "cs-raised"
               }`}
             >
-              <div className="mb-1 flex w-full items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-100">
-                  {fault.icon}
-                  {fault.label}
-                </span>
-                <span
-                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] uppercase ${
-                    active
-                      ? "bg-rose-500/25 text-rose-300"
-                      : "bg-slate-800 text-slate-400"
-                  }`}
-                >
-                  {active ? "ACTIVE" : fault.target}
-                </span>
+              <div>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold cs-text">{fault.label}</div>
+                    <div className="text-xs font-mono cs-text-muted">{fault.target}</div>
+                  </div>
+                  <span
+                    className={`rounded px-2 py-0.5 text-xs font-medium ${
+                      active
+                        ? "bg-rose-500/20 text-rose-700 dark:text-rose-200"
+                        : "cs-canvas cs-text-secondary"
+                    }`}
+                  >
+                    {active ? "Active" : "Healthy"}
+                  </span>
+                </div>
+                <p className="mt-2 text-xs cs-text-secondary">{fault.description}</p>
               </div>
-              <span className="text-xs text-slate-400">{fault.description}</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => onInjectFault(fault.id)}
+                disabled={loading}
+                className="h-8 w-full inline-flex items-center justify-center gap-1.5 rounded cs-canvas hover:opacity-90 text-xs font-medium cs-text disabled:opacity-50"
+              >
+                <Zap className="h-3.5 w-3.5 text-amber-500 dark:text-[#ff9900]" />
+                {loading ? "Injecting..." : `Trigger ${fault.label}`}
+              </button>
+            </div>
           );
         })}
       </div>

@@ -19,6 +19,69 @@ from mcp_servers.common.guards import resolve_safe_repo_path
 _PROTECTED_BRANCHES = {"main", "master", "prod", "production"}
 _FORBIDDEN_FILENAMES = {".env", ".env.local", ".env.prod", "terraform.tfvars"}
 _FORBIDDEN_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".tfstate")
+_GITHUB_URL_RE = re.compile(
+    r"^(?:https://github\.com/)?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
+_SHELL_META_RE = re.compile(r"[;&|$`<>!\r\n]")
+
+
+def validate_github_repo_url(raw_url: str) -> str:
+    """Validate and normalize a GitHub repository URL or owner/repo slug safely."""
+    cleaned = raw_url.strip()
+    if not cleaned or _SHELL_META_RE.search(cleaned):
+        raise ValueError(f"Unsafe or malformed repository URL: {raw_url!r}")
+    match = _GITHUB_URL_RE.fullmatch(cleaned)
+    if not match:
+        raise ValueError(
+            "Repository URL must match 'https://github.com/<owner>/<repo>' or '<owner>/<repo>'."
+        )
+    owner, repo = match.group(1), match.group(2)
+    if owner in {".", ".."} or repo in {".", ".."}:
+        raise ValueError(f"Unsafe path segments in repository identifier: {raw_url!r}")
+    return f"https://github.com/{owner}/{repo}.git"
+
+
+def resolve_target_repo_path(
+    default_root: Path,
+    *,
+    repo_path: str | None = None,
+    repo_url: str | None = None,
+    timeout_seconds: float = 30.0,
+) -> tuple[Path, Path | None]:
+    """Resolve a validated local repo path or shallow-clone a GitHub repository safely."""
+    if repo_path and repo_path.strip():
+        cleaned = repo_path.strip()
+        if "\x00" in cleaned or _SHELL_META_RE.search(cleaned):
+            raise ValueError(f"Unsafe characters in repo_path: {repo_path!r}")
+        resolved = Path(cleaned).expanduser().resolve()
+        if not resolved.exists() or not resolved.is_dir():
+            raise ValueError(f"Target repo_path does not exist or is not a directory: {cleaned!r}")
+        return resolved, None
+
+    if repo_url and repo_url.strip():
+        git_url = validate_github_repo_url(repo_url)
+        temp_parent = Path(tempfile.mkdtemp(prefix="sentinel-repo-"))
+        clone_dir = temp_parent / "repo"
+        try:
+            proc = subprocess.run(
+                ["git", "clone", "--depth", "1", git_url, str(clone_dir)],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except Exception:
+            shutil.rmtree(temp_parent, ignore_errors=True)
+            raise
+        if proc.returncode != 0 or not clone_dir.exists():
+            shutil.rmtree(temp_parent, ignore_errors=True)
+            detail = (proc.stderr or proc.stdout).strip() or "git clone failed"
+            raise ValueError(f"Failed cloning repository '{git_url}': {detail}")
+        return clone_dir, temp_parent
+
+    return default_root.resolve(), None
+
+
 ALLOWED_TYPESCRIPT_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx")
 ALLOWED_TYPESCRIPT_COMMANDS: dict[str, tuple[str, ...]] = {
     "npm test": ("npm", "test"),

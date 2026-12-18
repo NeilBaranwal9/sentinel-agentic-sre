@@ -43,6 +43,8 @@ class Settings(BaseSettings):
 
     # Repository & Phase 1 Remediation Engine
     repo_root: str = "."
+    sentinel_target_repo_path: str = ""
+    sentinel_target_repo_url: str = ""
     remediation_test_timeout_seconds: float = Field(default=60.0, ge=5.0, le=300.0)
 
     # Phase 2 GitHub Draft PR Automation (never exposed to LLM)
@@ -173,6 +175,12 @@ class Settings(BaseSettings):
         if dash and dash not in origins and "example.com" not in dash:
             origins.append(dash)
         return origins or ["http://localhost:3000"]
+
+    @property
+    def effective_repo_root(self) -> Path:
+        """Return configured target repository root, preferring SENTINEL_TARGET_REPO_PATH."""
+        target = self.sentinel_target_repo_path.strip()
+        return Path(target) if target else Path(self.repo_root)
 
     @property
     def effective_database_url(self) -> str:

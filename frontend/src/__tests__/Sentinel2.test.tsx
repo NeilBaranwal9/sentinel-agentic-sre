@@ -408,8 +408,8 @@ describe("Sentinel 2.0 Extended Dashboard Panels", () => {
     // Wait for incident selection and background sync
     await waitFor(() => expect(screen.getAllByText(/DB Connection Pool Exhaustion/i).length).toBeGreaterThan(0));
 
-    // 1. Remediation & PRs tab
-    fireEvent.click(screen.getByRole("button", { name: /Remediation & PRs/i }));
+    // 1. Remediation & Patches tab
+    fireEvent.click(screen.getByRole("button", { name: /Remediation & Patches/i }));
     await waitFor(() => expect(screen.getByText("rem-001")).toBeInTheDocument());
     expect(screen.getByText(/Tests Passed/i)).toBeInTheDocument();
 
@@ -456,8 +456,8 @@ describe("Sentinel 2.0 Extended Dashboard Panels", () => {
     fireEvent.click(screen.getByRole("button", { name: /Generate Postmortem/i }));
     await waitFor(() => expect(api.generatePostmortem).toHaveBeenCalledWith("inc-2001"));
 
-    // 4. Integrations tab
-    fireEvent.click(screen.getByRole("button", { name: /^Integrations$/i }));
+    // 4. Integrations & Settings tab
+    fireEvent.click(screen.getByRole("button", { name: /Integrations & Settings/i }));
     await waitFor(() => expect(screen.getByText(/SLACK_WEBHOOK_URL/i)).toBeInTheDocument());
     expect(screen.getByText(/incident_detected/)).toBeInTheDocument();
 

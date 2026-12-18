@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,7 @@ from sentinel_agent.remediation.ts_analysis import (
 from sentinel_agent.remediation.worktree import (
     ALLOWED_TYPESCRIPT_EXTENSIONS,
     IsolatedWorktree,
+    resolve_target_repo_path,
     validate_safe_patch_path,
     validate_typescript_commands,
     validate_typescript_patch_path,
@@ -113,6 +115,9 @@ class RemediationEngine:
         self,
         incident: IncidentRecord,
         requested_type: RemediationType | None = None,
+        *,
+        repo_path: str | None = None,
+        repo_url: str | None = None,
     ) -> RemediationProposal:
         """Analyze RCA & affected files, generate patch + tests, and validate in a worktree."""
         if incident.report is None:
@@ -125,35 +130,44 @@ class RemediationEngine:
         proposal_id = f"rem-{uuid.uuid4().hex[:10]}"
         branch_name = f"sentinel/remediate-{incident.incident_id}-{proposal_id[-6:]}"
 
-        with IsolatedWorktree(self._repo_root, branch_name) as wt:
-            plan = self._build_patch_plan(wt, incident, rem_type)
-            for fc in plan.file_changes:
-                wt.write_file(fc.relative_path, fc.content)
-            for tf in plan.test_files:
-                wt.write_file(tf.relative_path, tf.content)
+        target_root, cleanup_dir = resolve_target_repo_path(
+            self._repo_root, repo_path=repo_path, repo_url=repo_url
+        )
+        try:
+            with IsolatedWorktree(target_root, branch_name) as wt:
+                plan = self._build_patch_plan(wt, incident, rem_type)
+                for fc in plan.file_changes:
+                    wt.write_file(fc.relative_path, fc.content)
+                for tf in plan.test_files:
+                    wt.write_file(tf.relative_path, tf.content)
 
-            unified_diff = wt.unified_diff()
-            all_written = [f.relative_path for f in plan.file_changes]
-            test_rel_paths = [t.relative_path for t in plan.test_files]
-            if rem_type == "typescript_source":
-                commands = plan.validated_commands or [
-                    "npm test",
-                    "npm run lint",
-                    "npm run build",
-                ]
-                validation = wt.run_typescript_checks(
-                    commands=commands,
-                    checked_files=all_written + test_rel_paths,
-                    timeout_seconds=max(self._test_timeout, 120.0),
-                )
-                validated_commands = [label for label, _ in validate_typescript_commands(commands)]
-            else:
-                validation = wt.run_tests(
-                    plan.regression_targets,
-                    checked_files=all_written + test_rel_paths,
-                    timeout_seconds=self._test_timeout,
-                )
-                validated_commands = []
+                unified_diff = wt.unified_diff()
+                all_written = [f.relative_path for f in plan.file_changes]
+                test_rel_paths = [t.relative_path for t in plan.test_files]
+                if rem_type == "typescript_source":
+                    commands = plan.validated_commands or [
+                        "npm test",
+                        "npm run lint",
+                        "npm run build",
+                    ]
+                    validation = wt.run_typescript_checks(
+                        commands=commands,
+                        checked_files=all_written + test_rel_paths,
+                        timeout_seconds=max(self._test_timeout, 120.0),
+                    )
+                    validated_commands = [
+                        label for label, _ in validate_typescript_commands(commands)
+                    ]
+                else:
+                    validation = wt.run_tests(
+                        plan.regression_targets,
+                        checked_files=all_written + test_rel_paths,
+                        timeout_seconds=self._test_timeout,
+                    )
+                    validated_commands = []
+        finally:
+            if cleanup_dir is not None:
+                shutil.rmtree(cleanup_dir, ignore_errors=True)
 
         affected_files = [f.relative_path for f in plan.file_changes]
         tests_added = [t.relative_path for t in plan.test_files]

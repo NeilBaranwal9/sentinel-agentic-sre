@@ -192,12 +192,14 @@ describe("Sentinel UI", () => {
     const user = userEvent.setup();
     render(<App api={mockApi} />);
 
-    // Chaos Controls & active fault badge rendered
+    // Chaos Simulator tab -> Chaos Controls & active fault badge rendered
+    await user.click(screen.getByRole("button", { name: /Chaos Simulator/i }));
     expect(await screen.findByText("DB Pool Exhaustion")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /N\+1 SQL Regression/i }));
     await waitFor(() => expect(mockApi.injectFault).toHaveBeenCalledWith("n_plus_one_query"));
 
-    // Live Investigation MCP tool traces rendered
+    // Incident Command tab -> Live Investigation MCP tool traces rendered
+    await user.click(screen.getByRole("button", { name: /Incident Command/i }));
     expect(await screen.findByText("get_trace_details")).toBeInTheDocument();
 
     // Triage Report & clickable Jaeger link rendered

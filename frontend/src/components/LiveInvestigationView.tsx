@@ -1,10 +1,6 @@
-import React from "react";
-import { AlertCircle, CheckCircle2, Clock, Radio, Terminal, Wrench } from "lucide-react";
-import type {
-  IncidentDetailResponse,
-  IncidentSummary,
-  StreamEventEnvelope,
-} from "../types/api";
+import React, { useState } from "react";
+import { Activity, AlertTriangle, Clock, Search, Terminal } from "lucide-react";
+import type { IncidentDetailResponse, IncidentSummary, StreamEventEnvelope } from "../types/api";
 
 interface Props {
   incidents: IncidentSummary[];
@@ -15,19 +11,20 @@ interface Props {
 }
 
 const STATUS_BADGE: Record<string, string> = {
-  pending: "bg-slate-700 text-slate-200",
-  investigating: "bg-sky-500/20 text-sky-300 border border-sky-500/40",
-  awaiting_approval: "bg-amber-500/20 text-amber-300 border border-amber-500/40",
-  approved: "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40",
-  rejected: "bg-rose-500/20 text-rose-300 border border-rose-500/40",
-  no_action_required: "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40",
-  failed: "bg-rose-600/30 text-rose-200 border border-rose-500/50",
+  pending: "cs-canvas cs-text-secondary",
+  investigating: "bg-sky-500/15 text-sky-700 dark:text-sky-300",
+  awaiting_approval: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+  approved: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+  rejected: "bg-rose-500/15 text-rose-700 dark:text-rose-300",
+  no_action_required: "bg-teal-500/15 text-teal-700 dark:text-teal-300",
+  failed: "bg-rose-500/15 text-rose-700 dark:text-rose-300",
 };
 
-const SERVER_BADGE: Record<string, string> = {
-  "mcp-prometheus": "bg-orange-500/20 text-orange-300",
-  "mcp-otel": "bg-indigo-500/20 text-indigo-300",
-  "mcp-repo": "bg-teal-500/20 text-teal-300",
+const SEVERITY_BADGE: Record<string, string> = {
+  critical: "bg-rose-500/15 text-rose-700 dark:text-rose-300",
+  high: "bg-orange-500/15 text-orange-700 dark:text-orange-300",
+  warning: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+  info: "bg-sky-500/15 text-sky-700 dark:text-sky-300",
 };
 
 export const LiveInvestigationView: React.FC<Props> = ({
@@ -37,176 +34,161 @@ export const LiveInvestigationView: React.FC<Props> = ({
   liveEvents,
   onSelectIncident,
 }) => {
+  const [searchQuery, setSearchQuery] = useState("");
+  const [severityFilter, setSeverityFilter] = useState<string>("all");
   const incident = selectedDetail?.incident ?? null;
 
-  return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-      {/* Left pane: Active alerts & incident telemetry */}
-      <div className="space-y-4 lg:col-span-5">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-              <AlertCircle className="h-4 w-4 text-rose-400" />
-              Active Incidents &amp; Alerts ({incidents.length})
-            </h3>
-          </div>
+  const filteredIncidents = incidents.filter((inc) => {
+    const matchesSeverity = severityFilter === "all" || inc.severity === severityFilter;
+    const q = searchQuery.trim().toLowerCase();
+    const matchesQuery =
+      !q ||
+      inc.alert_name.toLowerCase().includes(q) ||
+      inc.service.toLowerCase().includes(q) ||
+      inc.incident_id.toLowerCase().includes(q) ||
+      (inc.root_cause_category || "").toLowerCase().includes(q);
+    return matchesSeverity && matchesQuery;
+  });
 
-          {incidents.length === 0 ? (
-            <p className="rounded-lg border border-dashed border-slate-800 p-4 text-center text-xs text-slate-400">
-              No incidents ingested yet. Inject a chaos fault above or wait for Alertmanager.
-            </p>
-          ) : (
-            <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
-              {incidents.map((item) => {
-                const isSelected = item.incident_id === selectedId;
-                return (
-                  <button
-                    key={item.incident_id}
-                    type="button"
-                    onClick={() => onSelectIncident(item.incident_id)}
-                    className={`w-full rounded-lg border p-2.5 text-left transition ${
-                      isSelected
-                        ? "border-sky-500/70 bg-slate-800/90"
-                        : "border-slate-800 bg-slate-950/60 hover:border-slate-700"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-sm font-medium text-slate-100">
-                        {item.alert_name}
-                      </span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
-                          STATUS_BADGE[item.status] ?? "bg-slate-800 text-slate-300"
-                        }`}
-                      >
-                        {item.status}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex items-center justify-between text-xs text-slate-400">
-                      <span>
-                        {item.service} · {item.root_cause_category ?? "triaging..."}
-                      </span>
-                      <span className="font-mono">x{item.occurrence_count}</span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
+  return (
+    <div className="space-y-4">
+      <div className="cs-card p-3 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-amber-500 dark:text-[#ff9900]" />
+            <h2 className="text-sm font-semibold cs-text">Incident Queue</h2>
+            <span className="rounded cs-raised px-2 py-0.5 text-xs cs-text-secondary tabular-nums">
+              {filteredIncidents.length}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(["all", "critical", "high", "warning"] as const).map((sev) => (
+              <button
+                key={sev}
+                type="button"
+                onClick={() => setSeverityFilter(sev)}
+                className={`h-7 px-2.5 rounded text-xs font-medium capitalize ${
+                  severityFilter === sev
+                    ? "bg-sky-600 text-white"
+                    : "cs-raised cs-text-secondary hover:cs-text"
+                }`}
+              >
+                {sev}
+              </button>
+            ))}
+          </div>
         </div>
 
-        {incident && (
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-            <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Incident Telemetry Metadata
-            </h4>
-            <dl className="grid grid-cols-2 gap-2 text-xs">
-              <div className="rounded bg-slate-950/60 p-2">
-                <dt className="text-slate-500">Incident ID</dt>
-                <dd className="font-mono text-slate-200">{incident.incident_id}</dd>
-              </div>
-              <div className="rounded bg-slate-950/60 p-2">
-                <dt className="text-slate-500">Deduplicated Hits</dt>
-                <dd className="font-mono text-slate-200">{incident.occurrence_count}</dd>
-              </div>
-              <div className="rounded bg-slate-950/60 p-2">
-                <dt className="text-slate-500">Latency</dt>
-                <dd className="font-mono text-slate-200">{incident.duration_ms.toFixed(1)} ms</dd>
-              </div>
-              <div className="rounded bg-slate-950/60 p-2">
-                <dt className="text-slate-500">LLM Cost</dt>
-                <dd className="font-mono text-slate-200">${incident.total_cost_usd.toFixed(6)}</dd>
-              </div>
-            </dl>
+        <div className="relative">
+          <Search className="w-3.5 h-3.5 cs-text-muted absolute left-2.5 top-2.5" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Filter incidents by alert, service, or root cause..."
+            aria-label="Filter incident queue"
+            className="w-full h-8 pl-8 pr-3 rounded cs-input text-xs"
+          />
+        </div>
 
-            {incident.warnings.length > 0 && (
-              <div className="mt-3 rounded-lg border border-amber-500/40 bg-amber-950/30 p-2.5 text-xs text-amber-200">
-                <div className="mb-1 font-semibold">Security / Observability Notices</div>
-                <ul className="list-disc space-y-0.5 pl-4">
-                  {incident.warnings.map((w, i) => (
-                    <li key={i}>{w}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
+        {filteredIncidents.length === 0 ? (
+          <div className="rounded-md cs-raised p-4 text-center text-xs cs-text-muted">
+            No matching incidents found. Analyze custom logs in Repo &amp; Log Analyzer or trigger a sample template.
+          </div>
+        ) : (
+          <div className="max-h-72 space-y-1.5 overflow-y-auto pr-1">
+            {filteredIncidents.map((inc) => {
+              const selected = inc.incident_id === selectedId;
+              return (
+                <button
+                  key={inc.incident_id}
+                  type="button"
+                  onClick={() => onSelectIncident(inc.incident_id)}
+                  className={`w-full rounded-md p-2.5 text-left transition-colors ${
+                    selected
+                      ? "bg-sky-500/12 ring-1 ring-inset ring-sky-500/60"
+                      : "cs-raised hover:opacity-90"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-xs font-semibold cs-text">{inc.alert_name}</span>
+                    <span
+                      className={`shrink-0 rounded px-2 py-0.5 text-xs font-medium ${
+                        STATUS_BADGE[inc.status] ?? "cs-canvas cs-text-secondary"
+                      }`}
+                    >
+                      {inc.status}
+                    </span>
+                  </div>
+
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs cs-text-muted">
+                    <span className={`rounded px-1.5 py-0.5 font-medium ${SEVERITY_BADGE[inc.severity]}`}>
+                      {inc.severity}
+                    </span>
+                    <span className="font-mono">{inc.service}</span>
+                    <span className="tabular-nums">x{inc.occurrence_count}</span>
+                    <span className="tabular-nums">{Math.round(inc.duration_ms)}ms</span>
+                  </div>
+                </button>
+              );
+            })}
           </div>
         )}
       </div>
 
-      {/* Right pane: Real-time streaming MCP tool calls & trace arguments */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 lg:col-span-7">
-        <div className="mb-3 flex items-center justify-between">
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-            <Terminal className="h-4 w-4 text-sky-400" />
-            Live MCP Investigation Stream
-          </h3>
-          {incident?.status === "investigating" && (
-            <span className="inline-flex items-center gap-1.5 text-xs text-sky-300">
-              <Radio className="h-3.5 w-3.5 animate-pulse" /> Streaming SSE
-            </span>
+      <div className="cs-card p-3 space-y-3">
+        <div className="flex items-center justify-between gap-2 border-b cs-border pb-2">
+          <div className="flex items-center gap-2">
+            <Terminal className="h-4 w-4 text-sky-500" />
+            <h3 className="text-sm font-semibold cs-text">Investigation Telemetry &amp; Traces</h3>
+          </div>
+          {incident && (
+            <span className="font-mono text-xs cs-text-muted truncate">{incident.incident_id}</span>
           )}
         </div>
 
         {!incident ? (
-          <p className="rounded-lg border border-dashed border-slate-800 p-8 text-center text-xs text-slate-400">
-            Select an incident on the left to inspect its MCP tool-calling investigation trace.
-          </p>
+          <div className="rounded-md cs-raised p-4 text-center text-xs cs-text-muted">
+            Select an incident to inspect captured evidence and diagnostic steps.
+          </div>
         ) : (
-          <div className="space-y-2.5">
+          <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
             {incident.tool_traces.map((trace) => (
-              <div
-                key={trace.step}
-                className="rounded-lg border border-slate-800 bg-slate-950/80 p-3 text-xs"
-              >
-                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-slate-500">#{trace.step}</span>
-                    <span
-                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
-                        SERVER_BADGE[trace.server] ?? "bg-slate-800 text-slate-300"
-                      }`}
-                    >
-                      {trace.server}
+              <div key={`${trace.step}-${trace.tool_name}`} className="cs-raised rounded-md p-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="rounded cs-canvas px-1.5 py-0.5 font-mono text-xs cs-text tabular-nums">
+                      #{trace.step}
                     </span>
-                    <span className="inline-flex items-center gap-1 font-mono font-semibold text-slate-100">
-                      <Wrench className="h-3 w-3 text-slate-400" />
-                      {trace.tool_name}
+                    <span className="font-mono font-semibold text-sky-600 dark:text-sky-300 truncate">
+                      <span>{trace.server}</span>
+                      <span className="cs-text-muted">.</span>
+                      <span>{trace.tool_name}</span>
                     </span>
                   </div>
-
-                  <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
-                    <span className="inline-flex items-center gap-1">
-                      <Clock className="h-3 w-3" />
-                      {trace.duration_ms.toFixed(1)} ms
-                    </span>
-                    {trace.is_error ? (
-                      <span className="text-rose-400">ERR</span>
-                    ) : (
-                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-                    )}
-                  </div>
+                  <span className="flex items-center gap-1 text-xs cs-text-muted tabular-nums shrink-0">
+                    <Clock className="h-3 w-3" />
+                    {trace.duration_ms.toFixed(1)}ms
+                  </span>
                 </div>
-
-                <div className="mb-1.5 rounded bg-slate-900 px-2 py-1 font-mono text-[11px] text-sky-300">
-                  args: {JSON.stringify(trace.arguments)}
-                </div>
-
-                <pre className="max-h-24 overflow-x-auto whitespace-pre-wrap break-words rounded bg-slate-900/60 p-2 font-mono text-[11px] text-slate-300">
+                <div className="mt-1.5 rounded cs-canvas p-2 font-mono text-xs cs-text-secondary break-words">
                   {trace.output_preview}
-                </pre>
+                </div>
               </div>
             ))}
 
-            {liveEvents
-              .filter((ev) => ev.event !== "tool_call_completed" && ev.event !== "heartbeat")
-              .map((ev, idx) => (
-                <div
-                  key={`${ev.event}-${idx}`}
-                  className="rounded border border-slate-800/80 bg-slate-950/40 px-2.5 py-1.5 font-mono text-[11px] text-slate-400"
-                >
-                  [{ev.event}] {JSON.stringify(ev.data).slice(0, 140)}
-                </div>
-              ))}
+            {incident.tool_traces.length === 0 && (
+              <div className="flex items-center gap-2 rounded cs-raised p-3 text-xs cs-text-secondary">
+                <Activity className="h-4 w-4 text-sky-500 shrink-0" />
+                <span>Analysis completed using direct log &amp; code payload.</span>
+              </div>
+            )}
+
+            {liveEvents.length > 0 && (
+              <div className="rounded cs-raised p-2 text-xs cs-text-secondary">
+                {liveEvents.length} live stream event(s) captured.
+              </div>
+            )}
           </div>
         )}
       </div>

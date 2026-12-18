@@ -2,7 +2,100 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  color-scheme: light;
+  --surface-canvas: #f8fafc;
+  --surface-shell: #ffffff;
+  --surface-card: #ffffff;
+  --surface-raised: #f1f5f9;
+  --border-hairline: rgba(15, 23, 42, 0.12);
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #526075;
+  --accent-amber: #b45309;
+}
+
+html.dark {
+  color-scheme: dark;
+  --surface-canvas: #0c1117;
+  --surface-shell: #121821;
+  --surface-card: #161e29;
+  --surface-raised: #1d2735;
+  --border-hairline: rgba(255, 255, 255, 0.09);
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --accent-amber: #ff9900;
+}
+
 body {
-  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
-    sans-serif;
+  font-family: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+    "Segoe UI", sans-serif;
+  background-color: var(--surface-canvas);
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+code,
+pre,
+.font-mono {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.cs-canvas {
+  background-color: var(--surface-canvas);
+  color: var(--text-primary);
+}
+
+.cs-shell {
+  background-color: var(--surface-shell);
+  border-color: var(--border-hairline);
+}
+
+.cs-card {
+  background-color: var(--surface-card);
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+}
+
+.cs-raised {
+  background-color: var(--surface-raised);
+  border-color: var(--border-hairline);
+}
+
+.cs-border {
+  border-color: var(--border-hairline);
+}
+
+.cs-text {
+  color: var(--text-primary);
+}
+
+.cs-text-secondary {
+  color: var(--text-secondary);
+}
+
+.cs-text-muted {
+  color: var(--text-muted);
+}
+
+.cs-input {
+  background-color: var(--surface-canvas);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+}
+
+.cs-input:focus {
+  outline: 2px solid #0284c7;
+  outline-offset: -1px;
+}
+
+::selection {
+  background-color: rgba(2, 132, 199, 0.28);
+  color: var(--text-primary);
 }
