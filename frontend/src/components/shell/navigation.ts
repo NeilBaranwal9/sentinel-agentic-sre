@@ -2,7 +2,7 @@ import type { AppPageId } from "../../types/api";
 
 export interface NavItemSpec {
   id: AppPageId;
-  section: "Get Started" | "Incident Operations" | "Remediation & Delivery" | "Cloud & Reliability";
+  section: "Repository Workspace" | "Cloud & Platform";
   label: string;
   shortDesc: string;
   keywords: string[];
@@ -17,235 +17,152 @@ export interface PageHelpSpec {
 }
 
 export const SIDEBAR_SECTIONS: NavItemSpec["section"][] = [
-  "Get Started",
-  "Incident Operations",
-  "Remediation & Delivery",
-  "Cloud & Reliability",
+  "Repository Workspace",
+  "Cloud & Platform",
 ];
 
 export function buildNavItems(awsLiveActive: boolean): NavItemSpec[] {
   return [
     {
       id: "overview",
-      section: "Get Started",
-      label: "Overview & Quickstart",
-      shortDesc: "4-step onboarding checklist, live architecture flow, and active workspace summary.",
-      keywords: ["home", "guide", "quickstart", "start", "architecture"],
+      section: "Repository Workspace",
+      label: "Overview & Repo Health",
+      shortDesc:
+        "Scanned file inventory, detected stack & reliability findings, and live file preview for your connected repo.",
+      keywords: ["home", "repo", "files", "overview", "health", "findings", "scan"],
     },
     {
       id: "incidents",
-      section: "Incident Operations",
-      label: "Incident Command",
-      shortDesc: "Inspect live incident queue, OpenTelemetry evidence citations, and approve triage.",
-      keywords: ["queue", "alerts", "triage", "otel", "traces"],
-    },
-    {
-      id: "analyzer",
-      section: "Incident Operations",
-      label: "Repo & Log Analyzer",
-      shortDesc: "Connect any public GitHub repository, inspect files, and analyze custom stack traces.",
-      keywords: ["github", "repo", "logs", "stack trace", "custom", "diff"],
-    },
-    {
-      id: "chaos",
-      section: "Incident Operations",
-      label: "Chaos Simulator",
-      shortDesc: "Trigger controlled latency, DB pool, memory, or N+1 SQL faults to test triage.",
-      keywords: ["fault", "inject", "traffic", "load", "simulate"],
+      section: "Repository Workspace",
+      label: "Incidents & Log Triage",
+      shortDesc:
+        "Repo-scoped incident queue, custom stack-trace analyzer, OTel citations, HITL approval, and Chaos simulator.",
+      keywords: ["incidents", "logs", "stack trace", "triage", "otel", "chaos", "simulate"],
     },
     {
       id: "remediation",
-      section: "Remediation & Delivery",
+      section: "Repository Workspace",
       label: "Remediation & Patches",
-      shortDesc: "Inspect line-numbered unified diffs, SHA-256 digests, and HITL patch approvals.",
-      keywords: ["patch", "diff", "pr", "git", "worktree", "sha256", "remediation"],
-    },
-    {
-      id: "execution",
-      section: "Remediation & Delivery",
-      label: "Execution Center",
-      shortDesc: "Propose, authorize with cryptographic nonce tokens, and execute rollout actions.",
-      keywords: ["deploy", "rollback", "kubernetes", "k8s", "execute"],
-    },
-    {
-      id: "aws",
-      section: "Cloud & Reliability",
-      label: awsLiveActive ? "Live AWS Cloud" : "AWS & LocalStack",
-      shortDesc: "Live AWS SNS -> SQS -> Lambda -> DynamoDB -> S3 -> CloudWatch pipeline console.",
-      keywords: ["aws", "lambda", "dynamodb", "s3", "sqs", "sns", "cloudwatch", "terraform"],
+      shortDesc:
+        "Unified code diffs, Web Crypto SHA-256 verification, HITL patch approval, Draft PRs, and rollout execution.",
+      keywords: ["patch", "diff", "sha256", "remediation", "pr", "execution", "rollback", "k8s"],
     },
     {
       id: "postmortems",
-      section: "Cloud & Reliability",
+      section: "Repository Workspace",
       label: "Postmortems",
-      shortDesc: "Generate blameless RCA reports, timelines, preventive actions, and Markdown exports.",
-      keywords: ["rca", "report", "markdown", "pdf", "export", "mttr"],
+      shortDesc:
+        "Blameless RCA reports scoped to your repository incidents with instant Markdown and JSON export.",
+      keywords: ["rca", "postmortem", "markdown", "pdf", "export", "mttr"],
     },
     {
-      id: "evals",
-      section: "Cloud & Reliability",
-      label: "Eval Scorecard",
-      shortDesc: "8/8 benchmark scorecard, grounded accuracy, p95 latency, cost, and injection tests.",
-      keywords: ["benchmark", "eval", "score", "accuracy", "latency", "cost"],
+      id: "aws",
+      section: "Cloud & Platform",
+      label: "Live AWS Stack",
+      shortDesc: awsLiveActive
+        ? "Live AWS SNS -> SQS -> Lambda -> DynamoDB -> S3 -> CloudWatch pipeline console."
+        : "AWS Serverless & LocalStack pipeline topology, IAM least-privilege audit, and Terraform specs.",
+      keywords: ["aws", "lambda", "dynamodb", "s3", "sqs", "sns", "cloudwatch", "terraform", "live"],
     },
     {
-      id: "integrations",
-      section: "Cloud & Reliability",
-      label: "Integrations & Settings",
-      shortDesc: "Configure self-hosted FastAPI URL, optional GitHub token, webhooks, and reset state.",
-      keywords: ["settings", "webhook", "slack", "pagerduty", "token", "backend"],
+      id: "settings",
+      section: "Cloud & Platform",
+      label: "Evals & Settings",
+      shortDesc:
+        "8/8 benchmark scorecard, model cost/latency comparisons, FastAPI backend URL, GitHub token, and reset controls.",
+      keywords: ["evals", "scorecard", "benchmark", "settings", "integrations", "token", "backend", "slack"],
     },
   ];
 }
 
 export const PAGE_HELP_CONTENT: Record<AppPageId, PageHelpSpec> = {
   overview: {
-    title: "Overview & Quickstart",
+    title: "Overview & Repo Health",
     whatDoes:
-      "Summarizes Sentinel readiness across your workspace: interactive setup progress, system topology, and current active incident status.",
+      "Displays the live scan results for your connected GitHub repository: language/stack breakdown, indexed files browser, and real reliability observations.",
     inputsExpected: [
-      "No inputs required to view — click any checklist step to launch that workflow.",
+      "Click any indexed file to preview its source code live via /api/repo/inspect.",
+      "Click Investigate & Patch on any finding to open a scoped incident and unified diff.",
     ],
     tryItChecklist: [
-      "Open Repo & Log Analyzer and inspect any GitHub repository (e.g. tiangolo/fastapi).",
-      "Paste an error trace to produce an RCA report and SHA-256 verified unified diff.",
-      "Sign in as Operator (top right) and approve the generated patch.",
-      "Open the AWS stack tab and run a live serverless SNS -> SQS -> Lambda -> DynamoDB event.",
+      "Inspect a source or config file from the Scanned Repository Browser.",
+      "Trigger Investigate & Patch on a detected reliability risk.",
+      "Use Switch Repo in the top bar anytime to analyze a different repository.",
     ],
     runtimeModeNote:
-      "Live Serverless Cloud Mode runs edge repo inspection + real AWS Lambda telemetry. Connect a FastAPI URL in Integrations & Settings for full local Git worktrees.",
+      "Zero fake starter incidents are injected — everything shown is derived from your connected repository or submitted logs.",
   },
   incidents: {
-    title: "Incident Command",
+    title: "Incidents & Log Triage",
     whatDoes:
-      "Displays incoming alerts and custom-analyzed incidents with grounded code/trace citations and human-in-the-loop (HITL) triage approval.",
+      "Manages incidents scoped to your connected repository alongside an inline stack-trace analyzer and optional Chaos Simulator.",
     inputsExpected: [
-      "Search query or severity filter to narrow the queue.",
-      "Optional sample scenario trigger or operator approval comment.",
+      "Click Analyze New Logs to paste an error traceback, Prometheus JSON, or .log upload.",
+      "Select an incident row to inspect MCP traces and complete HITL triage review.",
     ],
     tryItChecklist: [
-      "Select any incident row to view cited files, evidence, and unified diff.",
-      "Sign in via the Operator Account chip (top right) to unlock Approve / Reject actions.",
-      "Export the full incident payload as JSON for audit or bug tickets.",
+      "Paste a real exception traceback targeting a file in your repository.",
+      "Review cited trace IDs, evidence items, and HITL approve/reject controls.",
+      "Optionally open the Chaos Simulator sub-tab to test simulated infrastructure faults.",
     ],
     runtimeModeNote:
-      "In Serverless Cloud Mode, triage approvals and audit logs persist in localStorage. In Full Backend Mode, state persists in SQLite/Postgres.",
-  },
-  analyzer: {
-    title: "Repo & Log Analyzer",
-    whatDoes:
-      "Inspects any public GitHub repository live via the edge inspector or GitHub REST API and analyzes pasted stack traces, logs, or Prometheus/OTel JSON against your chosen file.",
-    inputsExpected: [
-      "GitHub repository URL or owner/repo slug (e.g. NeilBaranwal9/sentinel-agentic-sre).",
-      "Service name, severity, incident title, target file path, and multi-line logs/stack trace (or .log/.txt/.json upload).",
-    ],
-    tryItChecklist: [
-      "Click Load Repository on any GitHub repo and pick a source file from the tree.",
-      "Or select Load Sample Template for an instant realistic DB pool / 429 / config crash.",
-      "Click Analyze Logs & Generate Patch to compute a real contextual diff and SHA-256 hash.",
-    ],
-    runtimeModeNote:
-      "Add an optional GitHub PAT in Integrations & Settings (sessionStorage only) for private repos or 5,000 req/hr rate limits.",
-  },
-  chaos: {
-    title: "Chaos Simulator",
-    whatDoes:
-      "Simulates realistic infrastructure and code failures (DB pool leaks, upstream latency spikes, bad env vars, OOM pressure, N+1 queries) for validation.",
-    inputsExpected: ["Click any fault toggle or traffic burst button."],
-    tryItChecklist: [
-      "Inject DB Pool Exhaustion or Downstream Latency Spike.",
-      "Observe microservice telemetry snapshots update cleanly.",
-      "Use Reset All Faults to return simulated services to healthy baselines.",
-    ],
-    runtimeModeNote:
-      "In Serverless Cloud Mode, chaos state simulates locally without mutating real AWS resources.",
+      "In Serverless Cloud Mode, analyzed incidents and HITL approvals persist locally in browser storage; connect FastAPI for SQLite/Postgres persistence.",
   },
   remediation: {
     title: "Remediation & Patches",
     whatDoes:
-      "Reviews generated code fixes with line-numbered unified diffs, regression test skeletons, cryptographic SHA-256 digests, and Draft PR creation.",
+      "Unifies patch verification (contextual diffs + genuine SHA-256 digests + Draft PRs) with post-approval dry-run Execution & Rollout controls.",
     inputsExpected: [
-      "Target incident + remediation type (Python, TypeScript, DB Pool, Env, Docker, K8s).",
+      "Target incident and remediation strategy (Python, TypeScript, DB Pool, Env, Docker, K8s).",
       "Operator approval comment bound to the exact SHA-256 proposal hash.",
     ],
     tryItChecklist: [
-      "Select an incident and click Generate & Validate Patch.",
-      "Copy or download the .patch file directly for local git apply.",
-      "Sign in as Operator, click Approve Patch, then open a GitHub Draft PR preview.",
+      "Inspect the unified diff and copy or download the .patch file.",
+      "Click Approve Patch as an authenticated operator, then open a Draft PR preview.",
+      "Switch to the Execution & Rollout Center sub-tab to stage and verify deployment actions.",
     ],
     runtimeModeNote:
-      "Full Self-Hosted Local Mode runs isolated git worktree pytest/vitest suites; Serverless Cloud Mode computes genuine Web Crypto SHA-256 digests and syntax checks.",
-  },
-  execution: {
-    title: "Execution Center",
-    whatDoes:
-      "Governs post-approval production actions (pod restarts, replica scaling, rollbacks) with single-use hash-bound approval tokens and audit trails.",
-    inputsExpected: [
-      "Action type, target service, and operator authorization reason.",
-    ],
-    tryItChecklist: [
-      "Click Propose Production Action to stage a dry-run deployment step.",
-      "Authorize the pending action token (bound to action_hash).",
-      "Click Execute Approved Action to verify post-execution health checks.",
-    ],
-    runtimeModeNote:
-      "Dry-run guardrails remain enabled by default so no live production cluster is altered unexpectedly.",
-  },
-  aws: {
-    title: "AWS Serverless Stack",
-    whatDoes:
-      "Connects via Cloudflare Pages SigV4 proxy to real deployed AWS services: SNS topic, SQS + DLQ, Lambda processor/API, DynamoDB table, S3 artifacts, IAM least-privilege audit, and CloudWatch Logs.",
-    inputsExpected: [
-      "Scenario selector (e.g. demo-db-pool) for Run Event Pipeline or Lambda Invoke.",
-    ],
-    tryItChecklist: [
-      "Confirm the top indicator shows LIVE AWS · us-east-1 (or LocalStack when offline).",
-      "Click Run Event Pipeline to drive SNS -> SQS -> Lambda -> DynamoDB -> S3 live.",
-      "Inspect S3 object contents, IAM static policy checks, and CloudWatch log events.",
-    ],
-    runtimeModeNote:
-      "Protected by a 20s Cloudflare Cache API TTL on GET routes and max-2 request batching so the 10-concurrency AWS Lambda quota never throttles.",
+      "Compute-safe SHA-256 digests run in browser via Web Crypto; connecting FastAPI enables real isolated Git worktree test suites.",
   },
   postmortems: {
     title: "Postmortems",
     whatDoes:
-      "Compiles structured blameless RCA reports with incident timelines, contributing factors, MTTR metrics, and follow-up action items.",
-    inputsExpected: ["Selected incident and Generate Postmortem / Download actions."],
+      "Compiles structured blameless RCA reports with incident timelines, contributing factors, MTTR metrics, and preventive actions.",
+    inputsExpected: ["Select an analyzed incident and click Generate Postmortem or Export Markdown."],
     tryItChecklist: [
-      "Select any investigated or custom-analyzed incident.",
+      "Select an incident from your workspace queue.",
       "Click Generate Postmortem if none exists yet.",
-      "Download Markdown (.md) or JSON directly in browser (or PDF via FastAPI backend).",
+      "Download clean Markdown (.md) or JSON directly in browser.",
     ],
     runtimeModeNote:
-      "Markdown downloads generate cleanly client-side even without a running Python backend.",
+      "Markdown and JSON exports work offline without any backend dependency.",
   },
-  evals: {
-    title: "Eval Scorecard",
+  aws: {
+    title: "Live AWS Stack",
     whatDoes:
-      "Displays verified results across 8 benchmark fault scenarios plus multi-model comparison (accuracy, grounding, p95 latency, cost, and prompt-injection safety).",
-    inputsExpected: ["Search input or Passed/Failed filter pills."],
+      "Connects via Cloudflare Pages SigV4 proxy to real AWS Free Tier services: SNS -> SQS + DLQ -> Lambda -> DynamoDB -> S3 -> CloudWatch.",
+    inputsExpected: ["Scenario selector (e.g. demo-db-pool) for Run Event Pipeline or Invoke Lambda."],
     tryItChecklist: [
-      "Filter scenarios by keyword or expected root cause category.",
-      "Verify all 8/8 benchmark scenarios pass with 100% grounding & injection resistance.",
-      "Compare baseline mock_replay cost ($0.0028 mean / $0.000 mock) against optional cloud LLMs.",
+      "Verify the runtime badge confirms LIVE AWS · us-east-1.",
+      "Click Run Event Pipeline to write real records across SQS, Lambda, DynamoDB, and S3.",
+      "Inspect S3 object artifacts, IAM policy checks, and CloudWatch log events.",
     ],
     runtimeModeNote:
-      "Benchmarks match the repository's verified evals/results/latest_report.json snapshot.",
+      "Protected by a 20s Cloudflare Cache API TTL on GET routes and max-2 request batching so AWS Free Tier stays $0.00/month.",
   },
-  integrations: {
-    title: "Integrations & Settings",
+  settings: {
+    title: "Evals & Settings",
     whatDoes:
-      "Configures your optional Self-Hosted FastAPI Backend URL, optional session-only GitHub PAT, Slack/PagerDuty sandbox dispatch tests, and workspace reset.",
+      "Combines the 8/8 multi-axis Eval Scorecard & Model Benchmark table with runtime Backend URL, session GitHub token, webhook test, and Reset controls.",
     inputsExpected: [
-      "Optional Backend API URL (e.g. http://127.0.0.1:8000).",
-      "Optional GitHub token (kept strictly in browser sessionStorage).",
+      "Search/filter scenarios in the Eval Scorecard sub-tab.",
+      "Optional Self-Hosted FastAPI URL or session-only GitHub PAT in Integrations & Configuration.",
     ],
     tryItChecklist: [
-      "Enter a local FastAPI URL and click Test & Connect Backend to switch to Full Local Mode.",
-      "Test Slack or PagerDuty notification formatting via sandbox delivery logs.",
-      "Use Reset Workspace State anytime to return to clean starter templates.",
+      "Confirm 8/8 eval scenarios pass with 100% grounding and prompt-injection defense.",
+      "Switch to Integrations & Configuration to test Slack/PagerDuty payloads or connect FastAPI.",
     ],
     runtimeModeNote:
-      "No API keys or AWS secrets are ever persisted in backend configs or source files.",
+      "Tokens added in browser settings stay strictly in sessionStorage and are never written to git or backend config.",
   },
 };

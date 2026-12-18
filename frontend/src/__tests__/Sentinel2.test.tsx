@@ -403,12 +403,12 @@ describe("Sentinel 2.0 Extended Dashboard Panels", () => {
       subscribeIncidentStream: vi.fn().mockReturnValue(() => {}),
     };
 
-    render(<App api={api} />);
+    render(<App api={api} initialStage="workspace" initialPage="incidents" />);
 
     // Wait for incident selection and background sync
     await waitFor(() => expect(screen.getAllByText(/DB Connection Pool Exhaustion/i).length).toBeGreaterThan(0));
 
-    // 1. Remediation & Patches tab
+    // 1. Remediation & Patches tab -> Patch Diffs & HITL Gate
     fireEvent.click(screen.getByRole("button", { name: /Remediation & Patches/i }));
     await waitFor(() => expect(screen.getByText("rem-001")).toBeInTheDocument());
     expect(screen.getByText(/Tests Passed/i)).toBeInTheDocument();
@@ -426,7 +426,7 @@ describe("Sentinel 2.0 Extended Dashboard Panels", () => {
     await waitFor(() => expect(api.createGitHubDraftPR).toHaveBeenCalled());
     expect(screen.getByText(/acme\/sentinel-agentic-sre #42/)).toBeInTheDocument();
 
-    // 2. Execution Center tab
+    // 2. Execution Center sub-tab inside Remediation & Patches
     fireEvent.click(screen.getByRole("button", { name: /Execution Center/i }));
     await waitFor(() => expect(screen.getByText("exec-001")).toBeInTheDocument());
     expect(screen.getByText(/replicas=3/)).toBeInTheDocument();
@@ -456,13 +456,14 @@ describe("Sentinel 2.0 Extended Dashboard Panels", () => {
     fireEvent.click(screen.getByRole("button", { name: /Generate Postmortem/i }));
     await waitFor(() => expect(api.generatePostmortem).toHaveBeenCalledWith("inc-2001"));
 
-    // 4. Integrations & Settings tab
-    fireEvent.click(screen.getByRole("button", { name: /Integrations & Settings/i }));
+    // 4. Evals & Settings -> Integrations & Configuration sub-tab
+    fireEvent.click(screen.getByRole("button", { name: /Evals & Settings/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Integrations & Configuration/i }));
     await waitFor(() => expect(screen.getByText(/SLACK_WEBHOOK_URL/i)).toBeInTheDocument());
     expect(screen.getByText(/incident_detected/)).toBeInTheDocument();
 
-    // 5. Eval Scorecard + Benchmark Comparison tab
-    fireEvent.click(screen.getByRole("button", { name: /Eval Scorecard/i }));
+    // 5. Evals & Settings -> Eval Scorecard + Benchmark Comparison sub-tab
+    fireEvent.click(screen.getByRole("button", { name: /Eval Scorecard \(8\/8\)/i }));
     await waitFor(() =>
       expect(screen.getByText(/Multi-Model Benchmark Comparison \(10 Extended Scenarios\)/i)).toBeInTheDocument()
     );

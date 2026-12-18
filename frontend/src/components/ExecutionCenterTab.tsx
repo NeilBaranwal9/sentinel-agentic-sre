@@ -251,7 +251,7 @@ export const ExecutionCenterTab: React.FC<Props> = ({
                       type="button"
                       disabled={busy}
                       onClick={() => onExecute(ex.execution_id)}
-                      className="h-8 inline-flex items-center gap-1.5 rounded bg-sky-600 px-3 text-xs font-semibold text-white hover:bg-sky-700"
+                      className="h-8 inline-flex items-center gap-1.5 rounded bg-sky-700 px-3 text-xs font-semibold text-white hover:bg-sky-800"
                     >
                       <Play className="h-3.5 w-3.5" />
                       Execute Approved Action

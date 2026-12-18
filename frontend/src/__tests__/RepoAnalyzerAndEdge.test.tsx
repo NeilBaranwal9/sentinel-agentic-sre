@@ -5,13 +5,18 @@ import {
   handleRepoInspectRequest,
   normalizeGitHubRepo,
 } from "../../functions/api/repo/inspect";
-import { analyzeCustomIncidentLocally, computeSha256Hex } from "../lib/analyzer";
+import App, { type SentinelApiLike } from "../App";
 import { sentinelApi } from "../api/client";
-import { OverviewQuickstartPage } from "../components/OverviewQuickstartPage";
-import { RepoLogAnalyzerPage } from "../components/RepoLogAnalyzerPage";
+import {
+  STATIC_CHAOS_STATUS,
+  STATIC_EVAL_REPORT,
+  STATIC_INCIDENT_DETAILS,
+} from "../data/staticDemo";
+import { analyzeCustomIncidentLocally, computeSha256Hex } from "../lib/analyzer";
+import { analyzeRepositoryTree } from "../lib/repoAnalysis";
 import type { RepoWorkspace } from "../types/api";
 
-describe("Edge Repo Inspector & Analyzer", () => {
+describe("Edge Repo Inspector, Analyzer & 4-Stage Product Flow", () => {
   it("normalizes GitHub slugs and rejects non-GitHub or traversal inputs", () => {
     expect(normalizeGitHubRepo("https://github.com/NeilBaranwal9/sentinel-agentic-sre")).toEqual({
       owner: "NeilBaranwal9",
@@ -93,9 +98,30 @@ describe("Edge Repo Inspector & Analyzer", () => {
     }
   });
 
-  it("computes genuine 64-hex SHA-256 proposal digests and contextual diffs", async () => {
+  it("computes genuine 64-hex SHA-256 proposal digests and real tree findings without order_service boilerplate", async () => {
     const hash = await computeSha256Hex("sentinel-test-payload");
     expect(hash).toMatch(/^[a-f0-9]{64}$/);
+
+    const sampleWs: RepoWorkspace = {
+      fullName: "octocat/Hello-World",
+      owner: "octocat",
+      name: "Hello-World",
+      description: "First repo",
+      defaultBranch: "master",
+      language: "Mixed",
+      stars: 2500,
+      htmlUrl: "https://github.com/octocat/Hello-World",
+      updatedAt: "2026-12-18T00:00:00Z",
+      files: [{ path: "README", size: 12 }],
+      truncated: false,
+      selectedFile: null,
+      source: "edge_proxy",
+    };
+
+    const summary = analyzeRepositoryTree(sampleWs);
+    expect(summary.repoFullName).toBe("octocat/Hello-World");
+    expect(summary.findings.some((f) => f.id === "finding-missing-ci")).toBe(true);
+    expect(JSON.stringify(summary)).not.toContain("order_service");
 
     const analyzed = await analyzeCustomIncidentLocally({
       title: "DB pool exhausted in payments",
@@ -111,76 +137,6 @@ describe("Edge Repo Inspector & Analyzer", () => {
     expect(analyzed.proposal.proposal_hash).toMatch(/^[a-f0-9]{64}$/);
     expect(analyzed.proposal.unified_diff).toContain("--- a/app/db.py");
     expect(analyzed.postmortem.incident_id).toBe(analyzed.detail.incident.incident_id);
-  });
-
-  it("drives RepoLogAnalyzerPage & OverviewQuickstartPage interactively", async () => {
-    const user = userEvent.setup();
-    const mockWs: RepoWorkspace = {
-      fullName: "NeilBaranwal9/sentinel-agentic-sre",
-      owner: "NeilBaranwal9",
-      name: "sentinel-agentic-sre",
-      description: "Agentic SRE",
-      defaultBranch: "main",
-      language: "Python",
-      stars: 12,
-      htmlUrl: "https://github.com/NeilBaranwal9/sentinel-agentic-sre",
-      updatedAt: "2026-12-18T00:00:00Z",
-      files: [{ path: "sentinel_agent/main.py", size: 4200 }],
-      truncated: false,
-      selectedFile: {
-        path: "sentinel_agent/main.py",
-        content: "def create_app():\n    return None\n",
-        size: 36,
-        sha: "sha1",
-        htmlUrl: "https://github.com/NeilBaranwal9/sentinel-agentic-sre/blob/main/sentinel_agent/main.py",
-      },
-      source: "edge_proxy",
-    };
-
-    const inspectSpy = vi.fn(async () => mockWs);
-    const analyzeSpy = vi.fn(async (input) => (await analyzeCustomIncidentLocally(input)).detail);
-    const navSpy = vi.fn();
-
-    render(
-      <div>
-        <OverviewQuickstartPage
-          quickstart={{
-            repoConnected: true,
-            incidentAnalyzed: false,
-            patchApproved: false,
-            awsPipelineVerified: false,
-          }}
-          incidents={[]}
-          selectedId={null}
-          remediations={[]}
-          evalReport={null}
-          awsStatus={null}
-          backendReachable={false}
-          onSelectIncident={vi.fn()}
-          onNavigate={navSpy}
-        />
-        <RepoLogAnalyzerPage
-          activeRepo={mockWs}
-          connectedRepos={[mockWs]}
-          onInspectRepo={inspectSpy}
-          onAnalyzeIncident={analyzeSpy}
-          onNavigate={navSpy}
-        />
-      </div>,
-    );
-
-    expect(screen.getByText(/Interactive 4-Step Quickstart/i)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Load Repository/i }));
-    await waitFor(() => expect(inspectSpy).toHaveBeenCalled());
-
-    await user.type(screen.getByLabelText(/Incident Title/i), "Custom KeyError crash");
-    await user.type(screen.getByLabelText(/Service Name/i), "billing-api");
-    await user.type(
-      screen.getByLabelText(/Error Logs/i),
-      "KeyError: 'STRIPE_KEY' in billing/config.py",
-    );
-    await user.click(screen.getByRole("button", { name: /Analyze Logs & Generate Patch/i }));
-    await waitFor(() => expect(analyzeSpy).toHaveBeenCalled());
   });
 
   it("flattens nested edge /api/repo/inspect payloads into valid RepoWorkspace objects", async () => {
@@ -216,5 +172,102 @@ describe("Edge Repo Inspector & Analyzer", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it("executes full 4-stage journey: login -> connect -> analyzing -> workspace -> switch repo -> sign out", async () => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    const user = userEvent.setup();
+
+    const mockWs: RepoWorkspace = {
+      fullName: "tiangolo/fastapi",
+      owner: "tiangolo",
+      name: "fastapi",
+      description: "FastAPI web framework",
+      defaultBranch: "master",
+      language: "Python",
+      stars: 78000,
+      htmlUrl: "https://github.com/tiangolo/fastapi",
+      updatedAt: "2026-12-18T00:00:00Z",
+      files: [
+        { path: "fastapi/applications.py", size: 1200 },
+        { path: "pyproject.toml", size: 420 },
+      ],
+      truncated: false,
+      selectedFile: {
+        path: "fastapi/applications.py",
+        content: "def setup_app():\n    return None\n",
+        size: 32,
+        sha: "sha-fastapi",
+        htmlUrl: "https://github.com/tiangolo/fastapi/blob/master/fastapi/applications.py",
+      },
+      source: "edge_proxy",
+    };
+
+    const mockApi: SentinelApiLike = {
+      getChaosStatus: vi.fn(async () => STATIC_CHAOS_STATUS),
+      injectFault: vi.fn(async () => ({})),
+      resetChaos: vi.fn(async () => ({})),
+      toggleTraffic: vi.fn(async () => ({})),
+      listIncidents: vi.fn(async () => []),
+      getIncident: vi.fn(async () => STATIC_INCIDENT_DETAILS["demo-db-pool"]),
+      approveIncident: vi.fn(async () => STATIC_INCIDENT_DETAILS["demo-db-pool"]),
+      rejectIncident: vi.fn(async () => STATIC_INCIDENT_DETAILS["demo-db-pool"]),
+      getLatestEvals: vi.fn(async () => STATIC_EVAL_REPORT),
+      subscribeIncidentStream: vi.fn(() => () => {}),
+      inspectGitHubRepo: vi.fn(async () => mockWs),
+      analyzeCustomIncident: vi.fn(async (input) => (await analyzeCustomIncidentLocally(input)).detail),
+      getAwsStatus: vi.fn(async () => ({
+        provider: "aws" as const,
+        emulator: false,
+        actual_aws_deployed: true,
+        healthy: true,
+        region: "us-east-1",
+        masked_account_id: "6821****5088",
+        environment_badge: "LIVE AWS",
+        iac_badge: "TERRAFORM — LIVE SERVERLESS STACK",
+        zero_cost_local_only: false,
+        aws_integration_enabled: true,
+        endpoint_url: "",
+        localstack_reachable: false,
+        localstack_version: "",
+        resource_identifiers: {},
+        last_successful_operation: null,
+        services: [],
+      })),
+    };
+
+    render(<App api={mockApi} />);
+
+    // Stage 1: Login (no workspace sidebar visible)
+    expect(screen.getByText(/Sign in to Sentinel/i)).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: /Sentinel sections/i })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Sign In & Continue/i }));
+
+    // Stage 2: Connect Repository -> select chip -> Analyze Repository
+    expect(await screen.findByText(/Which repository should Sentinel analyze\?/i)).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: /Sentinel sections/i })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "tiangolo/fastapi" }));
+    await user.click(screen.getByRole("button", { name: /Analyze Repository/i }));
+
+    // Stage 3 -> Stage 4: Workspace scoped to tiangolo/fastapi with 6 sidebar items
+    await waitFor(() =>
+      expect(screen.getAllByText("tiangolo/fastapi").length).toBeGreaterThanOrEqual(1),
+    );
+    expect(screen.getByRole("navigation", { name: /Sentinel sections/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Overview & Repo Health/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Incidents & Log Triage/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Remediation & Patches/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Postmortems$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Live AWS Stack/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Evals & Settings/i })).toBeInTheDocument();
+
+    // Switch Repo -> returns cleanly to Stage 2
+    await user.click(screen.getByRole("button", { name: /Switch repository/i }));
+    expect(await screen.findByText(/Which repository should Sentinel analyze\?/i)).toBeInTheDocument();
+
+    // Sign Out -> returns cleanly to Stage 1
+    await user.click(screen.getByRole("button", { name: /Sign out/i }));
+    expect(await screen.findByText(/Sign in to Sentinel/i)).toBeInTheDocument();
   });
 });

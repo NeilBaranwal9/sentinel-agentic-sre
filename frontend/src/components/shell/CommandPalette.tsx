@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { ArrowRight, Search, X } from "lucide-react";
+import { ArrowLeftRight, ArrowRight, LogOut, Search, X } from "lucide-react";
 import type { AppPageId, IncidentSummary } from "../../types/api";
 import { buildNavItems } from "./navigation";
 
@@ -10,6 +10,8 @@ interface CommandPaletteProps {
   incidents: IncidentSummary[];
   onNavigate: (page: AppPageId) => void;
   onSelectIncident: (incidentId: string) => void;
+  onSwitchRepo: () => void;
+  onSignOut: () => void;
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -19,6 +21,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   incidents,
   onNavigate,
   onSelectIncident,
+  onSwitchRepo,
+  onSignOut,
 }) => {
   const [query, setQuery] = useState("");
 
@@ -66,7 +70,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Jump to page, incident, or AWS service..."
+            placeholder="Jump to workspace view, incident, or AWS stack..."
             className="flex-1 bg-transparent text-sm cs-text focus:outline-none"
           />
           <button
@@ -81,9 +85,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
         <div className="max-h-96 overflow-y-auto p-2 space-y-3">
           <div>
-            <div className="px-2.5 py-1 text-xs font-semibold cs-text-muted">Console Pages</div>
+            <div className="px-2.5 py-1 text-xs font-semibold cs-text-muted">Workspace Views</div>
             {navItems.length === 0 ? (
-              <div className="px-2.5 py-2 text-xs cs-text-muted">No matching pages.</div>
+              <div className="px-2.5 py-2 text-xs cs-text-muted">No matching views.</div>
             ) : (
               navItems.map((item) => (
                 <button
@@ -107,7 +111,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
           {matchedIncidents.length > 0 && (
             <div className="border-t cs-border pt-2">
-              <div className="px-2.5 py-1 text-xs font-semibold cs-text-muted">Active Incidents</div>
+              <div className="px-2.5 py-1 text-xs font-semibold cs-text-muted">Workspace Incidents</div>
               {matchedIncidents.map((inc) => (
                 <button
                   key={inc.incident_id}
@@ -130,6 +134,38 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               ))}
             </div>
           )}
+
+          <div className="border-t cs-border pt-2">
+            <div className="px-2.5 py-1 text-xs font-semibold cs-text-muted">Quick Actions</div>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onSwitchRepo();
+              }}
+              className="w-full px-2.5 py-2 rounded-md text-left hover:cs-raised flex items-center justify-between gap-2"
+            >
+              <span className="text-sm font-medium cs-text flex items-center gap-2">
+                <ArrowLeftRight className="w-4 h-4 text-sky-500" />
+                Switch GitHub Repository
+              </span>
+              <ArrowRight className="w-4 h-4 cs-text-muted shrink-0" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onSignOut();
+              }}
+              className="w-full px-2.5 py-2 rounded-md text-left hover:cs-raised flex items-center justify-between gap-2"
+            >
+              <span className="text-sm font-medium cs-text flex items-center gap-2">
+                <LogOut className="w-4 h-4 text-rose-500" />
+                Sign Out to Login Screen
+              </span>
+              <ArrowRight className="w-4 h-4 cs-text-muted shrink-0" />
+            </button>
+          </div>
         </div>
       </div>
     </div>

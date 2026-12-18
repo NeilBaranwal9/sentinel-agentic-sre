@@ -106,6 +106,7 @@ export interface IncidentRecord {
   source_type?: "alertmanager" | "test_runner";
   is_simulated?: boolean;
   demo_scenario_id?: string | null;
+  repo_full_name?: string;
 }
 
 export interface IncidentSummary {
@@ -124,6 +125,7 @@ export interface IncidentSummary {
   source_type?: "alertmanager" | "test_runner";
   is_simulated?: boolean;
   demo_scenario_id?: string | null;
+  repo_full_name?: string;
   created_at: string;
   updated_at: string;
 }
@@ -268,6 +270,7 @@ export interface RemediationProposal {
   status: RemediationStatus;
   approved_by?: string | null;
   decision_comment?: string | null;
+  repo_full_name?: string;
   created_at: string;
   updated_at: string;
 }
@@ -380,6 +383,7 @@ export interface PostmortemRecord {
   mttr_seconds: number;
   markdown_path: string;
   pdf_path: string;
+  repo_full_name?: string;
   created_at: string;
 }
 
@@ -637,17 +641,15 @@ export interface AWSCloudWatchResponse {
 
 // --- Sentinel Restructure: Dynamic Repo, Analyzer & Console Shell Types ---
 
+export type WorkflowStage = "login" | "connect" | "analyzing" | "workspace";
+
 export type AppPageId =
   | "overview"
   | "incidents"
-  | "analyzer"
-  | "chaos"
   | "remediation"
-  | "execution"
-  | "aws"
   | "postmortems"
-  | "evals"
-  | "integrations";
+  | "aws"
+  | "settings";
 
 export type AppTheme = "dark" | "light";
 
@@ -708,5 +710,37 @@ export interface SampleIncidentTemplate {
   filePath: string;
   logsOrTrace: string;
   sampleCode: string;
+}
+
+export interface RepoFinding {
+  id: string;
+  severity: SeverityLevel;
+  category: string;
+  title: string;
+  description: string;
+  filePath: string;
+  suggestedAction: string;
+  source: "static_scan" | "log_triage";
+}
+
+export interface RepoAnalysisSummary {
+  repoFullName: string;
+  defaultBranch: string;
+  primaryLanguage: string;
+  totalFiles: number;
+  truncated: boolean;
+  analyzedAt: string;
+  counts: {
+    sourceFiles: number;
+    testFiles: number;
+    configFiles: number;
+    ciFiles: number;
+    infraFiles: number;
+  };
+  stackSignals: string[];
+  entryPoints: string[];
+  findings: RepoFinding[];
+  logTriageIncidentId?: string;
+  logTriageCategory?: RootCauseCategory;
 }
 

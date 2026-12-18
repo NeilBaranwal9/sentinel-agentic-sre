@@ -408,11 +408,17 @@ export function buildContextualDiff(
 ): { unifiedDiff: string; patchedContent: string } {
   const target = filePath.trim() || "runtime-config.yml";
   const isTs = /\.(ts|tsx|js|jsx|mjs)$/i.test(target);
+  const isPy = /\.py$/i.test(target);
+  const isYaml = /\.ya?ml$/i.test(target);
+  const isEnvFile = /(^|\/)\.env/i.test(target);
+  const isDocker = /(^|\/)Dockerfile/i.test(target);
   const lines = fileContent ? fileContent.replace(/\r\n/g, "\n").split("\n") : [];
 
   if (lines.length > 0) {
     let matchIdx = -1;
-    if (rule) {
+    if (isYaml) {
+      matchIdx = lines.findIndex((ln) => /^\s*(jobs:|runs-on:|timeout-minutes:)/i.test(ln));
+    } else if (rule && (isPy || isTs)) {
       matchIdx = lines.findIndex((ln) => rule.anchorPatterns.some((rx) => rx.test(ln)));
     }
     if (matchIdx < 0) {
@@ -422,14 +428,41 @@ export function buildContextualDiff(
     const start = Math.max(0, matchIdx - 2);
     const end = Math.min(lines.length, matchIdx + 3);
     const targetLine = lines[matchIdx] ?? "";
-    const patchBody = rule
-      ? rule.buildPatchLines(targetLine, isTs)
-      : [
-          `-${targetLine}`,
-          isTs
-            ? `+${targetLine} // Added input validation & telemetry guard`
-            : `+${targetLine}  # Added input validation & telemetry guard`,
-        ];
+    let patchBody: string[];
+    if (rule && (isPy || isTs)) {
+      patchBody = rule.buildPatchLines(targetLine, isTs);
+    } else if (isYaml) {
+      patchBody = target.includes(".github/workflows") && !lines.some((l) => /timeout-minutes:/i.test(l))
+        ? [
+            `-${targetLine}`,
+            `+${targetLine}`,
+            `+# Recommended workflow guard: set job-level timeout-minutes: 15`,
+          ]
+        : [
+            `-${targetLine}`,
+            `+${targetLine}`,
+            `+# Guard runtime YAML config with explicit bounds & health validation`,
+          ];
+    } else if (isEnvFile) {
+      patchBody = [
+        `-${targetLine}`,
+        `+# Ensure required env variables fail fast in startup validation`,
+        `+${targetLine}`,
+      ];
+    } else if (isDocker) {
+      patchBody = [
+        `-${targetLine}`,
+        `+${targetLine}`,
+        `+# Harden container: enforce non-root USER & explicit HEALTHCHECK`,
+      ];
+    } else {
+      patchBody = [
+        `-${targetLine}`,
+        isTs
+          ? `+${targetLine} // Added input validation & telemetry guard`
+          : `+${targetLine}  # Added input validation & telemetry guard`,
+      ];
+    }
 
     const diffBodyLines: string[] = [];
     for (let i = start; i < end; i += 1) {
@@ -507,6 +540,16 @@ export function buildRegressionTestSkeleton(
   };
 }
 
+function extractRepoFullName(repoUrl?: string): string | undefined {
+  const raw = (repoUrl || "").trim();
+  if (!raw) return undefined;
+  const normalized = raw
+    .replace(/^https?:\/\/github\.com\//i, "")
+    .replace(/\.git$/i, "")
+    .replace(/^\/+|\/+$/g, "");
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(normalized) ? normalized : undefined;
+}
+
 export async function analyzeCustomIncidentLocally(input: CustomIncidentInput): Promise<{
   detail: IncidentDetailResponse;
   proposal: RemediationProposal;
@@ -518,6 +561,7 @@ export async function analyzeCustomIncidentLocally(input: CustomIncidentInput): 
   const injectionMatches = detectPromptInjection(input.logsOrTrace);
   const classification = classifyLogsDeterministically(input.logsOrTrace);
   const targetFile = (input.filePath || "").trim() || "runtime-logs";
+  const repoFullName = extractRepoFullName(input.repoUrl);
   const { unifiedDiff, patchedContent } = buildContextualDiff(
     targetFile,
     input.fileContent || "",
@@ -629,6 +673,7 @@ export async function analyzeCustomIncidentLocally(input: CustomIncidentInput): 
         : [],
     source_type: "alertmanager",
     is_simulated: false,
+    repo_full_name: repoFullName,
   };
 
   const detail: IncidentDetailResponse = {
@@ -684,6 +729,7 @@ export async function analyzeCustomIncidentLocally(input: CustomIncidentInput): 
     status: "pending_review",
     approved_by: null,
     decision_comment: null,
+    repo_full_name: repoFullName,
     created_at: nowIso,
     updated_at: nowIso,
   };
@@ -734,6 +780,7 @@ export async function analyzeCustomIncidentLocally(input: CustomIncidentInput): 
     mttr_seconds: 42,
     markdown_path: `postmortems/${incidentId}.md`,
     pdf_path: "",
+    repo_full_name: repoFullName,
     created_at: nowIso,
   };
 

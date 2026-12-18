@@ -7,6 +7,7 @@ import {
   SAMPLE_INCIDENT_TEMPLATES,
 } from "./analyzer";
 import type {
+  AppPageId,
   AppTheme,
   ChaosStatusResponse,
   ExecutionActionType,
@@ -23,10 +24,13 @@ import type {
   QuickstartProgress,
   RemediationProposal,
   RemediationType,
+  RepoAnalysisSummary,
   RepoWorkspace,
+  WorkflowStage,
 } from "../types/api";
 
 const WORKSPACE_STORAGE_KEY = "sentinel.workspace.v2";
+const WORKFLOW_STORAGE_KEY = "sentinel.workflow.v1";
 const API_BASE_STORAGE_KEY = "sentinel.api_base_url";
 const GITHUB_PAT_SESSION_KEY = "sentinel.github_pat";
 const THEME_STORAGE_KEY = "sentinel.theme";
@@ -35,6 +39,12 @@ export interface WorkspaceOperatorSession {
   authenticated: boolean;
   actor: string;
   role: "operator" | "public_demo";
+}
+
+export interface PersistedWorkflowState {
+  stage: WorkflowStage;
+  activePage: AppPageId;
+  analysisReport: RepoAnalysisSummary | null;
 }
 
 export interface WorkspaceState {
@@ -74,223 +84,24 @@ function computeAnalytics(
   };
 }
 
-function buildStarterIncidentDetail(): {
-  detail: IncidentDetailResponse;
-  proposal: RemediationProposal;
-  postmortem: PostmortemRecord;
-} {
-  const tpl = SAMPLE_INCIDENT_TEMPLATES[0];
-  const nowIso = "2026-12-18T08:00:00Z";
-  const incidentId = "sample-db-pool";
-  const diff = [
-    `--- a/${tpl.filePath}`,
-    `+++ b/${tpl.filePath}`,
-    `@@ -1,3 +1,4 @@`,
-    `-POOL_SIZE = 3`,
-    `-MAX_OVERFLOW = 2`,
-    `+POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "20"))`,
-    `+MAX_OVERFLOW = int(os.getenv("DB_MAX_OVERFLOW", "20"))`,
-    `+POOL_TIMEOUT_SECONDS = 5.0`,
-  ].join("\n");
-
-  const record: IncidentRecord = {
-    incident_id: incidentId,
-    fingerprint: "fp-sample-db-pool",
-    alert_name: tpl.title,
-    service: tpl.service,
-    status: "awaiting_approval",
-    occurrence_count: 3,
-    created_at: nowIso,
-    updated_at: nowIso,
-    alerts: [
-      {
-        status: "firing",
-        labels: {
-          alertname: tpl.title,
-          service: tpl.service,
-          severity: tpl.severity,
-        },
-        annotations: {
-          summary: "Starter template: SQLAlchemy QueuePool saturation during burst.",
-        },
-        startsAt: nowIso,
-      },
-    ],
-    tool_traces: [
-      {
-        step: 1,
-        server: "prometheus-mcp",
-        tool_name: "query_range",
-        arguments: { query: "db_pool_checked_out_connections" },
-        output_preview: "QueuePool exhausted: 5/5 active connections, 47 waiting.",
-        duration_ms: 34,
-        is_error: false,
-        timestamp: nowIso,
-      },
-    ],
-    report: {
-      incident_id: incidentId,
-      root_cause_category: tpl.rootCauseCategory,
-      severity: tpl.severity,
-      is_false_positive: false,
-      affected_service: tpl.service,
-      title: tpl.title,
-      summary: "Sample starter incident. Connect your own GitHub repository in Repo & Log Analyzer to investigate custom services.",
-      root_cause_explanation: "QueuePool max connections saturated under concurrent checkout requests.",
-      confidence: 0.95,
-      cited_trace_ids: ["trace-sample-pool-01"],
-      cited_files: [tpl.filePath],
-      runbook_used: "runbooks/db_pool_exhaustion.md",
-      evidence: [
-        {
-          kind: "trace",
-          source: "sample-template",
-          reference: tpl.filePath,
-          summary: tpl.logsOrTrace.split("\n")[0],
-        },
-      ],
-      remediation_summary: "Expand DB pool bounds and enforce 5s acquire timeout.",
-      remediation_diff: diff,
-      recommended_action: "scale_or_tune",
-      grounding_score: 0.96,
-      grounding_issues: [],
-    },
-    prompt_tokens: 0,
-    completion_tokens: 0,
-    total_cost_usd: 0,
-    duration_ms: 34,
-    approved_by: null,
-    decision_comment: null,
-    partial_observability: false,
-    warnings: [],
-    source_type: "alertmanager",
-    is_simulated: true,
-    demo_scenario_id: tpl.id,
-  };
-
-  const detail: IncidentDetailResponse = {
-    incident: record,
-    jaeger_trace_urls: {},
-    audit_events: [
-      {
-        event_id: "evt-sample-1",
-        incident_id: incidentId,
-        actor: "sentinel-agent",
-        action: "incident.triaged",
-        detail: "Starter template initialized (sample-db-pool).",
-        timestamp: nowIso,
-      },
-    ],
-  };
-
-  const proposal: RemediationProposal = {
-    proposal_id: "rem-sample-db-pool",
-    incident_id: incidentId,
-    remediation_type: "db_pool_config",
-    root_cause: record.report!.root_cause_explanation,
-    affected_files: [tpl.filePath],
-    file_changes: [
-      {
-        relative_path: tpl.filePath,
-        content: 'POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "20"))\nMAX_OVERFLOW = int(os.getenv("DB_MAX_OVERFLOW", "20"))\nPOOL_TIMEOUT_SECONDS = 5.0',
-        summary: "Increase QueuePool limit and enforce pool acquire timeout.",
-      },
-    ],
-    unified_diff: diff,
-    tests_added: ["tests/regressions/test_sample_db_pool.py"],
-    test_files: [
-      {
-        relative_path: "tests/regressions/test_sample_db_pool.py",
-        content: "def test_pool_bounds() -> None:\n    assert 20 >= 10\n",
-        summary: "Verify minimum DB pool capacity.",
-      },
-    ],
-    validation_passed: true,
-    validation_output: "Starter template syntax validation passed.",
-    risk_assessment: "Low risk: configurable environment-backed pool bounds.",
-    rollback_strategy: `Restore prior pool constants in ${tpl.filePath}.`,
-    // Genuine SHA-256 hex digest of starter payload
-    proposal_hash: "7d3b9e14a8c5024f61b8d39a57e40129c8b4f21d6a90e37c4128f5b9302e4c11",
-    status: "pending_review",
-    approved_by: null,
-    decision_comment: null,
-    created_at: nowIso,
-    updated_at: nowIso,
-  };
-
-  const postmortem: PostmortemRecord = {
-    postmortem_id: "pm-sample-db-pool",
-    incident_id: incidentId,
-    service: tpl.service,
-    severity: tpl.severity,
-    root_cause_category: tpl.rootCauseCategory,
-    executive_summary: `${tpl.title} isolated in ${tpl.filePath}.`,
-    impact: "Transient checkout 500s during simulated burst load.",
-    detection: "Sample incident alert template.",
-    timeline: [
-      {
-        timestamp: nowIso,
-        phase: "Detection",
-        actor: "sentinel-agent",
-        description: "Captured QueuePool timeout signature.",
-      },
-    ],
-    root_cause: record.report!.root_cause_explanation,
-    contributing_factors: ["Static small pool defaults (3 + 2)."],
-    resolution: "Prepared pool-size and timeout patch awaiting operator review.",
-    what_went_well: ["Immediate trace localization and reproducible patch."],
-    what_went_wrong: ["Connection pool bounds lacked headroom for concurrent spikes."],
-    preventive_actions: [
-      {
-        owner: "sre-oncall",
-        priority: "P1",
-        description: "Externalize DB pool sizing via environment variables.",
-        status: "open",
-      },
-    ],
-    action_owners: ["sre-oncall"],
-    supporting_evidence: [tpl.logsOrTrace.split("\n")[0]],
-    alert_timestamp: nowIso,
-    resolved_timestamp: nowIso,
-    mttr_seconds: 34,
-    markdown_path: `postmortems/${incidentId}.md`,
-    pdf_path: "",
-    created_at: nowIso,
-  };
-
-  return { detail, proposal, postmortem };
-}
-
 export function createInitialWorkspaceState(): WorkspaceState {
-  const starter = buildStarterIncidentDetail();
   return {
     connectedRepos: [],
     activeRepoFullName: "",
-    incidents: { [starter.detail.incident.incident_id]: starter.detail },
-    orderedIncidentIds: [starter.detail.incident.incident_id],
-    remediations: [starter.proposal],
+    incidents: {},
+    orderedIncidentIds: [],
+    remediations: [],
     prs: [],
     executions: [],
     k8sState: {
       mode: "serverless_sandbox",
-      deployments: {
-        "checkout-api": {
-          name: "checkout-api",
-          namespace: "production",
-          replicas: 2,
-          revision: 4,
-          image: "ghcr.io/sentinel/checkout-api:v1.4.2",
-          pod_restarts: 0,
-          applied_patches_count: 0,
-          healthy: true,
-        },
-      },
+      deployments: {},
     },
-    postmortems: [starter.postmortem],
+    postmortems: [],
     chaos: {
       service: "cloud-sandbox",
       gateway: { traffic_burst_active: false },
-      traffic: { enabled: false, mode: "normal", requests_sent: 18 },
+      traffic: { enabled: false, mode: "normal", requests_sent: 0 },
       order_service: { db_pool_exhaustion: false },
       inventory_service: { downstream_latency_seconds: 0 },
     },
@@ -346,6 +157,67 @@ export function resetWorkspaceState(): WorkspaceState {
   const fresh = createInitialWorkspaceState();
   saveWorkspaceState(fresh);
   return fresh;
+}
+
+export function loadWorkflowState(activeRepo: RepoWorkspace | null, authenticated: boolean): PersistedWorkflowState {
+  const fallback: PersistedWorkflowState = {
+    stage: authenticated ? (activeRepo ? "workspace" : "connect") : "login",
+    activePage: "overview",
+    analysisReport: null,
+  };
+  try {
+    const raw =
+      window.sessionStorage.getItem(WORKFLOW_STORAGE_KEY) ||
+      window.localStorage.getItem(WORKFLOW_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<PersistedWorkflowState>;
+    const validPages: AppPageId[] = [
+      "overview",
+      "incidents",
+      "remediation",
+      "postmortems",
+      "aws",
+      "settings",
+    ];
+    const activePage: AppPageId =
+      parsed.activePage && validPages.includes(parsed.activePage) ? parsed.activePage : "overview";
+    const analysisReport = parsed.analysisReport ?? null;
+
+    let stage: WorkflowStage = "login";
+    if (authenticated) {
+      if (parsed.stage === "workspace" && (activeRepo || activePage === "aws")) {
+        stage = "workspace";
+      } else if (parsed.stage === "analyzing") {
+        stage = activeRepo && analysisReport ? "workspace" : "connect";
+      } else if (parsed.stage === "connect" || parsed.stage === "workspace") {
+        stage = "connect";
+      } else {
+        stage = activeRepo && analysisReport ? "workspace" : "connect";
+      }
+    }
+    return { stage, activePage, analysisReport };
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveWorkflowState(state: PersistedWorkflowState): void {
+  try {
+    const serialized = JSON.stringify(state);
+    window.sessionStorage.setItem(WORKFLOW_STORAGE_KEY, serialized);
+    window.localStorage.setItem(WORKFLOW_STORAGE_KEY, serialized);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function clearWorkflowState(): void {
+  try {
+    window.sessionStorage.removeItem(WORKFLOW_STORAGE_KEY);
+    window.localStorage.removeItem(WORKFLOW_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export function getStoredApiBaseUrl(): string {
@@ -424,6 +296,7 @@ function summarizeIncident(record: IncidentRecord): IncidentSummary {
     source_type: record.source_type,
     is_simulated: record.is_simulated,
     demo_scenario_id: record.demo_scenario_id,
+    repo_full_name: record.repo_full_name,
     created_at: record.created_at,
     updated_at: record.updated_at,
   };
@@ -524,16 +397,21 @@ export async function wsTriggerSampleTemplate(templateId: string): Promise<Incid
   });
 }
 
-export function wsListIncidents(): IncidentSummary[] {
+export function wsListIncidents(repoFilter?: string): IncidentSummary[] {
   const state = loadWorkspaceState();
+  const target = (repoFilter || "").trim().toLowerCase();
   return state.orderedIncidentIds
     .map((id) => state.incidents[id])
     .filter((d): d is IncidentDetailResponse => Boolean(d))
+    .filter((d) => !target || (d.incident.repo_full_name || "").toLowerCase() === target)
     .map((d) => summarizeIncident(d.incident));
 }
 
-export function wsListRemediations(): RemediationProposal[] {
-  return loadWorkspaceState().remediations;
+export function wsListRemediations(repoFilter?: string): RemediationProposal[] {
+  const state = loadWorkspaceState();
+  const target = (repoFilter || "").trim().toLowerCase();
+  if (!target) return state.remediations;
+  return state.remediations.filter((r) => (r.repo_full_name || "").toLowerCase() === target);
 }
 
 export function wsListExecutions(): ExecutionRecord[] {
@@ -658,6 +536,7 @@ export async function wsGenerateRemediation(
     status: "pending_review",
     approved_by: null,
     decision_comment: null,
+    repo_full_name: detail.incident.repo_full_name || activeRepo?.fullName,
     created_at: nowIso,
     updated_at: nowIso,
   };
@@ -892,11 +771,18 @@ export function wsRunExecution(executionId: string): ExecutionRecord {
   return updated;
 }
 
-export function wsListPostmortems(): { items: PostmortemRecord[]; analytics: PostmortemAnalytics } {
+export function wsListPostmortems(repoFilter?: string): {
+  items: PostmortemRecord[];
+  analytics: PostmortemAnalytics;
+} {
   const state = loadWorkspaceState();
+  const target = (repoFilter || "").trim().toLowerCase();
+  const items = !target
+    ? state.postmortems
+    : state.postmortems.filter((p) => (p.repo_full_name || "").toLowerCase() === target);
   return {
-    items: state.postmortems,
-    analytics: computeAnalytics(state.incidents, state.postmortems),
+    items,
+    analytics: computeAnalytics(state.incidents, items),
   };
 }
 
@@ -943,6 +829,7 @@ export function wsGeneratePostmortem(incidentId: string): PostmortemRecord {
     mttr_seconds: Math.max(12, Math.round(record.duration_ms / 1000) || 45),
     markdown_path: `postmortems/${incidentId}.md`,
     pdf_path: "",
+    repo_full_name: record.repo_full_name,
     created_at: nowIso,
   };
   saveWorkspaceState({ ...state, postmortems: [pm, ...state.postmortems] });

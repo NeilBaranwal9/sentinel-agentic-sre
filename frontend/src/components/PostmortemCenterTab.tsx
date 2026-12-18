@@ -51,7 +51,7 @@ export const PostmortemCenterTab: React.FC<Props> = ({
               type="button"
               disabled={busy || !selectedIncident}
               onClick={() => selectedIncident && onGenerate(selectedIncident.incident_id)}
-              className="h-8 rounded-md bg-sky-600 px-3 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-40"
+              className="h-8 rounded-md bg-sky-700 px-3 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-40"
             >
               Generate Postmortem
             </button>

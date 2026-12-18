@@ -1,29 +1,36 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Info, Sparkles, X } from "lucide-react";
 import {
+  configureBackendApiUrl,
   getEffectiveApiBaseUrl,
   isAwsLiveMode,
   probeBackendHealth,
-  configureBackendApiUrl,
   sentinelApi,
 } from "./api/client";
 import { AwsArchitectureTab } from "./components/AwsArchitectureTab";
-import { ChaosControlPanel } from "./components/ChaosControlPanel";
-import { EvalScorecardTab } from "./components/EvalScorecardTab";
-import { ExecutionCenterTab } from "./components/ExecutionCenterTab";
-import { IntegrationsTab } from "./components/IntegrationsTab";
-import { LiveInvestigationView } from "./components/LiveInvestigationView";
+import { EvalsAndSettingsTab } from "./components/EvalsAndSettingsTab";
+import { IncidentsTriageTab } from "./components/IncidentsTriageTab";
 import { OverviewQuickstartPage } from "./components/OverviewQuickstartPage";
 import { PostmortemCenterTab } from "./components/PostmortemCenterTab";
-import { RemediationCenterTab } from "./components/RemediationCenterTab";
-import { RepoLogAnalyzerPage } from "./components/RepoLogAnalyzerPage";
+import { RemediationWorkspaceTab } from "./components/RemediationWorkspaceTab";
 import { CommandPalette } from "./components/shell/CommandPalette";
 import { HelpDrawer } from "./components/shell/HelpDrawer";
 import { buildNavItems } from "./components/shell/navigation";
 import { SidebarNav } from "./components/shell/SidebarNav";
 import { TopUtilityBar } from "./components/shell/TopUtilityBar";
-import { TriageReportGate } from "./components/TriageReportGate";
-import { getStoredTheme, loadWorkspaceState, setStoredTheme } from "./lib/workspaceStore";
+import { AnalyzingRepoStage } from "./components/stages/AnalyzingRepoStage";
+import { ConnectRepoStage } from "./components/stages/ConnectRepoStage";
+import { LoginStage } from "./components/stages/LoginStage";
+import {
+  clearWorkflowState,
+  getStoredTheme,
+  loadWorkflowState,
+  loadWorkspaceState,
+  saveWorkflowState,
+  setStoredGitHubPat,
+  setStoredTheme,
+  wsSetOperatorSession,
+} from "./lib/workspaceStore";
 import type {
   AppPageId,
   AppTheme,
@@ -51,11 +58,13 @@ import type {
   K8sClusterState,
   PostmortemAnalytics,
   PostmortemRecord,
-  QuickstartProgress,
   RemediationProposal,
   RemediationType,
+  RepoAnalysisSummary,
+  RepoFinding,
   RepoWorkspace,
   StreamEventEnvelope,
+  WorkflowStage,
 } from "./types/api";
 
 export interface SentinelApiLike {
@@ -161,13 +170,50 @@ export interface SentinelApiLike {
 
 interface AppProps {
   api?: SentinelApiLike;
+  initialStage?: WorkflowStage;
+  initialPage?: AppPageId;
+  initialRepo?: RepoWorkspace | null;
+  initialAnalysis?: RepoAnalysisSummary | null;
 }
 
-export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
+export const App: React.FC<AppProps> = ({
+  api = sentinelApi,
+  initialStage,
+  initialPage,
+  initialRepo = undefined,
+  initialAnalysis = undefined,
+}) => {
   const isCustomInjectedApi = api !== sentinelApi;
 
+  const initialStoredWs = loadWorkspaceState();
+  const initialStoredRepo =
+    initialRepo !== undefined
+      ? initialRepo
+      : initialStoredWs.connectedRepos.find(
+          (r) => r.fullName === initialStoredWs.activeRepoFullName,
+        ) ??
+        initialStoredWs.connectedRepos[0] ??
+        null;
+  const initialWorkflow = loadWorkflowState(
+    initialStoredRepo,
+    initialStoredWs.operatorSession.authenticated,
+  );
+
   const [theme, setTheme] = useState<AppTheme>(getStoredTheme);
-  const [activePage, setActivePage] = useState<AppPageId>("overview");
+  const [stage, setStage] = useState<WorkflowStage>(initialStage ?? initialWorkflow.stage);
+  const [activePage, setActivePage] = useState<AppPageId>(
+    initialPage ?? initialWorkflow.activePage,
+  );
+  const [activeRepo, setActiveRepo] = useState<RepoWorkspace | null>(initialStoredRepo);
+  const [analysisSummary, setAnalysisSummary] = useState<RepoAnalysisSummary | null>(
+    initialAnalysis !== undefined ? initialAnalysis : initialWorkflow.analysisReport,
+  );
+  const [pendingRepoUrl, setPendingRepoUrl] = useState(
+    initialStoredRepo?.htmlUrl || "NeilBaranwal9/sentinel-agentic-sre",
+  );
+  const [pendingLogs, setPendingLogs] = useState("");
+  const [connectError, setConnectError] = useState<string | null>(null);
+
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [helpDrawerOpen, setHelpDrawerOpen] = useState(false);
@@ -176,7 +222,19 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
   const [backendReachable, setBackendReachable] = useState<boolean>(isCustomInjectedApi);
   const [apiBaseUrl, setApiBaseUrl] = useState<string>(getEffectiveApiBaseUrl);
 
-  const [authStatus, setAuthStatus] = useState<AuthSessionStatus | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthSessionStatus | null>(() =>
+    initialStoredWs.operatorSession.authenticated
+      ? {
+          authenticated: true,
+          role: initialStoredWs.operatorSession.role,
+          actor: initialStoredWs.operatorSession.actor,
+          demo_mode: true,
+          auth_enforced: false,
+          operator_login_enabled: true,
+          environment: "cloudflare-serverless",
+        }
+      : null,
+  );
   const [demoScenarios, setDemoScenarios] = useState<DemoScenarioSpec[]>([]);
   const [chaosStatus, setChaosStatus] = useState<ChaosStatusResponse | null>(null);
   const [incidents, setIncidents] = useState<IncidentSummary[]>([]);
@@ -206,31 +264,17 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
   const [awsError, setAwsError] = useState<string | null>(null);
   const [loadingAws, setLoadingAws] = useState(false);
 
-  const [connectedRepos, setConnectedRepos] = useState<RepoWorkspace[]>(
-    () => loadWorkspaceState().connectedRepos,
-  );
-  const [quickstart, setQuickstart] = useState<QuickstartProgress>(
-    () => loadWorkspaceState().quickstart,
-  );
-
   const [busyFault, setBusyFault] = useState<string | null>(null);
   const [submittingDecision, setSubmittingDecision] = useState(false);
   const [busySentinel2, setBusySentinel2] = useState(false);
   const [loadingEvals, setLoadingEvals] = useState(false);
   const [loadingIntegrations, setLoadingIntegrations] = useState(false);
-
   const [flashMessage, setFlashMessage] = useState<{
     kind: "error" | "success" | "info";
     text: string;
   } | null>(null);
 
   const awsLoadInFlightRef = useRef(false);
-
-  const syncLocalWorkspaceSignals = useCallback(() => {
-    const ws = loadWorkspaceState();
-    setConnectedRepos(ws.connectedRepos);
-    setQuickstart(ws.quickstart);
-  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -243,6 +287,13 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
   }, [theme]);
 
   useEffect(() => {
+    if (!initialStage) {
+      saveWorkflowState({ stage, activePage, analysisReport: analysisSummary });
+    }
+  }, [stage, activePage, analysisSummary, initialStage]);
+
+  useEffect(() => {
+    if (stage !== "workspace") return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -251,7 +302,7 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [stage]);
 
   const loadIncidentDetail = useCallback(
     async (incidentId: string) => {
@@ -400,13 +451,15 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
         setIncidents(list);
         if (list.length > 0 && (!selectedId || !list.some((i) => i.incident_id === selectedId))) {
           setSelectedId(list[0].incident_id);
+        } else if (list.length === 0) {
+          setSelectedId(null);
+          setSelectedDetail(null);
         }
-        if (selectedId && !preserveDetail) {
+        if (selectedId && !preserveDetail && list.some((i) => i.incident_id === selectedId)) {
           await Promise.all([loadIncidentDetail(selectedId), loadSentinel2Data(selectedId)]);
         } else {
-          await loadSentinel2Data(selectedId ?? list[0]?.incident_id ?? null);
+          await loadSentinel2Data(list.some((i) => i.incident_id === selectedId) ? selectedId : list[0]?.incident_id ?? null);
         }
-        syncLocalWorkspaceSignals();
       } catch (err) {
         setFlashMessage({
           kind: "error",
@@ -414,7 +467,7 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
         });
       }
     },
-    [api, selectedId, loadIncidentDetail, loadSentinel2Data, syncLocalWorkspaceSignals],
+    [api, selectedId, loadIncidentDetail, loadSentinel2Data],
   );
 
   const loadEvals = useCallback(async () => {
@@ -438,31 +491,41 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
     }
   }, [api]);
 
+  // Never call /api/aws/* outside Stage 4 ("workspace")
   useEffect(() => {
+    if (stage !== "workspace") return;
     void loadDemoAndAuth();
     void refreshAll();
     void loadEvals();
-    void loadAwsStatusOnly();
+    if (activePage === "aws") {
+      void loadAwsData();
+    } else {
+      void loadAwsStatusOnly();
+    }
     const timer = window.setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       void refreshAll();
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [loadDemoAndAuth, refreshAll, loadEvals, loadAwsStatusOnly]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stage]);
 
+  // Single 90s visibility-paused heartbeat strictly on Live AWS Stack tab
   useEffect(() => {
-    if (activePage !== "aws") return;
+    if (stage !== "workspace" || activePage !== "aws") return;
     const heartbeat = window.setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       void loadAwsStatusOnly();
     }, 90_000);
     return () => window.clearInterval(heartbeat);
-  }, [activePage, loadAwsStatusOnly]);
+  }, [stage, activePage, loadAwsStatusOnly]);
 
   useEffect(() => {
-    if (!selectedId) {
-      setSelectedDetail(null);
-      setLiveEvents([]);
+    if (stage !== "workspace" || !selectedId) {
+      if (!selectedId) {
+        setSelectedDetail(null);
+        setLiveEvents([]);
+      }
       return;
     }
     setLiveEvents([]);
@@ -489,29 +552,180 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
       }
     });
     return unsubscribe;
-  }, [api, selectedId, loadIncidentDetail, refreshAll, loadSentinel2Data]);
+  }, [stage, api, selectedId, loadIncidentDetail, refreshAll, loadSentinel2Data]);
 
   const handleSelectPage = (page: AppPageId) => {
     setActivePage(page);
-    if (page === "integrations") void loadIntegrations();
+    if (page === "settings") void loadIntegrations();
     if (page === "aws") void loadAwsData();
   };
 
-  const handleLogin = async (token: string, actor: string) => {
-    if (!api.loginOperator) return;
-    const session = await api.loginOperator(token, actor);
-    setAuthStatus(session);
-    setFlashMessage({
-      kind: "success",
-      text: `Signed in cleanly as ${session.actor}. HITL approvals and controls unlocked.`,
-    });
+  const handleStageSignIn = async (actor: string, token: string, isGuest: boolean) => {
+    const cleanedToken = token.trim();
+    const cleanedActor = isGuest ? "guest-demo" : actor.trim() || "sre-operator";
+    const looksLikeGitHubPat = /^(gh[pou]_|github_pat_)/.test(cleanedToken);
+
+    if (cleanedToken && looksLikeGitHubPat) {
+      setStoredGitHubPat(cleanedToken);
+    }
+
+    if (!isCustomInjectedApi && getEffectiveApiBaseUrl() && cleanedToken && !looksLikeGitHubPat) {
+      const probe = await probeBackendHealth();
+      if (probe.reachable && api.loginOperator) {
+        const session = await api.loginOperator(cleanedToken, cleanedActor);
+        setAuthStatus(session);
+        setBackendReachable(true);
+        setConnectError(null);
+        setStage("connect");
+        return;
+      }
+    }
+
+    if (api.loginOperator && isCustomInjectedApi) {
+      const session = await api.loginOperator(cleanedToken, cleanedActor);
+      setAuthStatus(session);
+    } else {
+      const next = wsSetOperatorSession(true, cleanedActor);
+      setAuthStatus({
+        authenticated: next.operatorSession.authenticated,
+        role: isGuest ? "public_demo" : next.operatorSession.role,
+        actor: next.operatorSession.actor,
+        demo_mode: true,
+        auth_enforced: false,
+        operator_login_enabled: true,
+        environment: "cloudflare-serverless",
+      });
+    }
+    setConnectError(null);
+    setStage("connect");
   };
 
   const handleLogout = async () => {
-    if (!api.logoutOperator) return;
-    await api.logoutOperator();
-    await loadDemoAndAuth();
-    setFlashMessage({ kind: "info", text: "Signed out of operator session." });
+    if (api.logoutOperator) {
+      await api.logoutOperator().catch(() => ({ status: "logged_out" }));
+    } else {
+      wsSetOperatorSession(false);
+    }
+    setStoredGitHubPat("");
+    clearWorkflowState();
+    setAuthStatus(null);
+    setCommandOpen(false);
+    setHelpDrawerOpen(false);
+    setMobileSidebarOpen(false);
+    setFlashMessage(null);
+    setStage("login");
+  };
+
+  const handleStartAnalysis = (repoUrl: string, logsOrTrace: string) => {
+    setPendingRepoUrl(repoUrl);
+    setPendingLogs(logsOrTrace);
+    setConnectError(null);
+    setStage("analyzing");
+  };
+
+  const handleSkipToAws = () => {
+    setActiveRepo(null);
+    setAnalysisSummary(null);
+    setActivePage("aws");
+    setStage("workspace");
+  };
+
+  const handleInspectRepo = useCallback(
+    async (repoUrl: string, filePath?: string) => {
+      const inspectFn = api.inspectGitHubRepo ?? sentinelApi.inspectGitHubRepo;
+      return inspectFn(repoUrl, filePath);
+    },
+    [api],
+  );
+
+  const handleAnalyzeCustomIncident = useCallback(
+    async (input: CustomIncidentInput) => {
+      const analyzeFn = api.analyzeCustomIncident ?? sentinelApi.analyzeCustomIncident;
+      const detail = await analyzeFn(input);
+      setSelectedId(detail.incident.incident_id);
+      setSelectedDetail(detail);
+      if (stage === "workspace") {
+        await refreshAll();
+        await loadSentinel2Data(detail.incident.incident_id);
+      }
+      setFlashMessage({
+        kind: "success",
+        text: `Generated RCA & SHA-256 remediation diff for ${detail.incident.incident_id}.`,
+      });
+      return detail;
+    },
+    [api, stage, refreshAll, loadSentinel2Data],
+  );
+
+  const handleAnalysisComplete = useCallback(
+    (
+      ws: RepoWorkspace,
+      summary: RepoAnalysisSummary,
+      triageDetail: IncidentDetailResponse | null,
+    ) => {
+      setActiveRepo(ws);
+      setAnalysisSummary(summary);
+      if (triageDetail) {
+        setSelectedId(triageDetail.incident.incident_id);
+        setSelectedDetail(triageDetail);
+      } else {
+        setSelectedId(null);
+        setSelectedDetail(null);
+      }
+      setActivePage("overview");
+      setStage("workspace");
+    },
+    [],
+  );
+
+  const handleInspectFileInOverview = async (filePath: string) => {
+    if (!activeRepo) return;
+    const updated = await handleInspectRepo(activeRepo.fullName, filePath);
+    setActiveRepo(updated);
+  };
+
+  const handleInvestigateFinding = async (finding: RepoFinding) => {
+    if (!activeRepo) return;
+    let fileContent: string | undefined;
+    if (activeRepo.selectedFile?.path === finding.filePath) {
+      fileContent = activeRepo.selectedFile.content;
+    } else if (activeRepo.files.some((f) => f.path === finding.filePath)) {
+      try {
+        const updated = await handleInspectRepo(activeRepo.fullName, finding.filePath);
+        setActiveRepo(updated);
+        fileContent = updated.selectedFile?.content;
+      } catch {
+        fileContent = undefined;
+      }
+    }
+    const detail = await handleAnalyzeCustomIncident({
+      title: finding.title,
+      service: activeRepo.name,
+      severity: finding.severity,
+      logsOrTrace: `${finding.title}\n${finding.description}\nTarget: ${finding.filePath}`,
+      repoUrl: activeRepo.htmlUrl,
+      filePath: finding.filePath,
+      fileContent,
+    });
+    setSelectedId(detail.incident.incident_id);
+    setSelectedDetail(detail);
+    setActivePage("remediation");
+  };
+
+  const handleTriageSelectedFile = async (filePath: string, fileContent: string) => {
+    if (!activeRepo) return;
+    const detail = await handleAnalyzeCustomIncident({
+      title: `Reliability review on ${filePath}`,
+      service: activeRepo.name,
+      severity: "warning",
+      logsOrTrace: `Targeted source audit requested for ${filePath} in ${activeRepo.fullName}.`,
+      repoUrl: activeRepo.htmlUrl,
+      filePath,
+      fileContent,
+    });
+    setSelectedId(detail.incident.incident_id);
+    setSelectedDetail(detail);
+    setActivePage("remediation");
   };
 
   const handleInjectFault = async (faultId: string) => {
@@ -614,31 +828,6 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
     }
   };
 
-  const handleInspectRepo = async (repoUrl: string, filePath?: string) => {
-    const inspectFn = api.inspectGitHubRepo ?? sentinelApi.inspectGitHubRepo;
-    const ws = await inspectFn(repoUrl, filePath);
-    syncLocalWorkspaceSignals();
-    setFlashMessage({
-      kind: "success",
-      text: `Loaded GitHub repository ${ws.fullName} (${ws.files.length} indexed files).`,
-    });
-    return ws;
-  };
-
-  const handleAnalyzeCustomIncident = async (input: CustomIncidentInput) => {
-    const analyzeFn = api.analyzeCustomIncident ?? sentinelApi.analyzeCustomIncident;
-    const detail = await analyzeFn(input);
-    setSelectedId(detail.incident.incident_id);
-    setSelectedDetail(detail);
-    await refreshAll();
-    await loadSentinel2Data(detail.incident.incident_id);
-    setFlashMessage({
-      kind: "success",
-      text: `Generated RCA & SHA-256 remediation diff for ${detail.incident.incident_id}.`,
-    });
-    return detail;
-  };
-
   const handleTriggerSample = async (scenarioId: string) => {
     if (!api.triggerDemoScenario) return;
     setBusySentinel2(true);
@@ -649,10 +838,7 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
       setSelectedDetail(res.detail);
       await refreshAll();
       await loadSentinel2Data(res.incident_id);
-      setFlashMessage({
-        kind: "success",
-        text: `Loaded sample incident ${res.incident_id}.`,
-      });
+      setFlashMessage({ kind: "success", text: `Loaded sample incident ${res.incident_id}.` });
     } catch (err) {
       setFlashMessage({
         kind: "error",
@@ -663,25 +849,77 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
     }
   };
 
+  const toggleTheme = () => setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+  const actorDisplay = authStatus?.actor || "sre-operator";
+
+  if (stage === "login") {
+    return (
+      <LoginStage
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onSignIn={handleStageSignIn}
+      />
+    );
+  }
+
+  if (stage === "connect") {
+    return (
+      <ConnectRepoStage
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        actor={actorDisplay}
+        initialRepoUrl={pendingRepoUrl}
+        initialLogs={pendingLogs}
+        errorMsg={connectError}
+        onSignOut={() => void handleLogout()}
+        onAnalyze={handleStartAnalysis}
+        onSkipToAws={handleSkipToAws}
+      />
+    );
+  }
+
+  if (stage === "analyzing") {
+    return (
+      <AnalyzingRepoStage
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        actor={actorDisplay}
+        targetRepoUrl={pendingRepoUrl}
+        pastedLogs={pendingLogs}
+        onSignOut={() => void handleLogout()}
+        onInspectRepo={handleInspectRepo}
+        onAnalyzeLogs={handleAnalyzeCustomIncident}
+        onSuccess={handleAnalysisComplete}
+        onBackToConnect={(msg) => {
+          setConnectError(msg || null);
+          setStage("connect");
+        }}
+      />
+    );
+  }
+
   const selectedIncidentSummary =
     incidents.find((i) => i.incident_id === selectedId) ?? incidents[0] ?? null;
-
   const awsLiveActive = Boolean(awsStatus?.actual_aws_deployed);
   const navItems = buildNavItems(awsLiveActive);
   const currentNav = navItems.find((n) => n.id === activePage) ?? navItems[0];
   const pendingRemCount = remediations.filter((r) => r.status === "pending_review").length;
   const isServerlessMode = !isCustomInjectedApi && !backendReachable;
-  const activeRepo = connectedRepos[0] ?? null;
 
   return (
     <div className="min-h-screen cs-canvas flex flex-col">
       <TopUtilityBar
         theme={theme}
-        onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+        onToggleTheme={toggleTheme}
         helpOpen={helpDrawerOpen}
         onToggleHelp={() => setHelpDrawerOpen((v) => !v)}
         onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
         onOpenCommandPalette={() => setCommandOpen(true)}
+        activeRepo={activeRepo}
+        onSwitchRepo={() => {
+          setConnectError(null);
+          setStage("connect");
+        }}
         authStatus={authStatus}
         awsStatus={awsStatus}
         awsError={awsError}
@@ -689,7 +927,6 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
         backendReachable={backendReachable}
         apiBaseUrl={apiBaseUrl}
         onNavigate={handleSelectPage}
-        onLogin={handleLogin}
         onLogout={handleLogout}
       />
 
@@ -698,6 +935,7 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
           activePage={activePage}
           onSelectPage={handleSelectPage}
           awsLiveActive={awsLiveActive}
+          activeRepo={activeRepo}
           collapsed={sidebarCollapsed}
           onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
           mobileOpen={mobileSidebarOpen}
@@ -708,11 +946,17 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
 
         <main className="flex-1 min-w-0">
           <div className="max-w-[1400px] mx-auto px-4 sm:px-6 py-5 space-y-5">
-            {/* Single Cloudscape Breadcrumb + Page Header Row */}
+            {/* Cloudscape Breadcrumb + Page Header Row */}
             <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b cs-border">
               <div className="min-w-0">
-                <div className="text-xs cs-text-muted flex items-center gap-1.5">
+                <div className="text-xs cs-text-muted flex items-center gap-1.5 flex-wrap">
                   <span>Sentinel</span>
+                  {activeRepo && (
+                    <>
+                      <span>/</span>
+                      <span className="font-mono cs-text-secondary">{activeRepo.fullName}</span>
+                    </>
+                  )}
                   <span>/</span>
                   <span className="cs-text-secondary font-medium">{currentNav.label}</span>
                 </div>
@@ -731,21 +975,18 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
                 <p className="text-sm cs-text-muted mt-0.5">{currentNav.shortDesc}</p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {activePage !== "analyzer" && (
-                  <button
-                    type="button"
-                    onClick={() => handleSelectPage("analyzer")}
-                    className="h-9 px-3.5 rounded-md bg-amber-600 hover:bg-amber-700 dark:bg-[#ff9900] dark:hover:bg-amber-500 text-white dark:text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Analyze Repo &amp; Logs</span>
-                  </button>
-                )}
-              </div>
+              {activePage !== "incidents" && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectPage("incidents")}
+                  className="h-9 px-3.5 rounded-md bg-amber-600 hover:bg-amber-700 dark:bg-[#ff9900] dark:hover:bg-amber-500 text-white dark:text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Triage Logs</span>
+                </button>
+              )}
             </header>
 
-            {/* Single Dismissible Flashbar */}
             {flashMessage && (
               <div
                 role="status"
@@ -778,112 +1019,66 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
               </div>
             )}
 
-            {/* 10 Routed Console Pages */}
             {activePage === "overview" && (
               <OverviewQuickstartPage
-                quickstart={quickstart}
+                activeRepo={activeRepo}
+                analysisSummary={analysisSummary}
                 incidents={incidents}
-                selectedId={selectedId}
                 remediations={remediations}
-                evalReport={evalReport}
                 awsStatus={awsStatus}
                 backendReachable={backendReachable}
-                onSelectIncident={(id) => {
-                  setSelectedId(id);
-                  void loadIncidentDetail(id);
+                onInspectFile={handleInspectFileInOverview}
+                onInvestigateFinding={handleInvestigateFinding}
+                onTriageSelectedFile={handleTriageSelectedFile}
+                onSwitchRepo={() => {
+                  setConnectError(null);
+                  setStage("connect");
                 }}
                 onNavigate={handleSelectPage}
               />
             )}
 
             {activePage === "incidents" && (
-              <div className="space-y-4">
-                {demoScenarios.length > 0 && (
-                  <div className="cs-card px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="cs-text-secondary">
-                      Test incident workflows anytime or connect your own GitHub repo in Repo &amp; Log Analyzer:
-                    </span>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <select
-                        aria-label="Load Sample Scenario"
-                        defaultValue=""
-                        disabled={busySentinel2}
-                        onChange={(e) => {
-                          if (e.target.value) {
-                            void handleTriggerSample(e.target.value);
-                            e.target.value = "";
-                          }
-                        }}
-                        className="h-8 px-2.5 rounded cs-input text-xs max-w-full w-full sm:w-auto"
-                      >
-                        <option value="">Load Sample Template...</option>
-                        {demoScenarios.map((sc) => (
-                          <option key={sc.scenario_id} value={sc.scenario_id}>
-                            {sc.title} ({sc.severity})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-                  <div className="lg:col-span-5 min-w-0">
-                    <LiveInvestigationView
-                      incidents={incidents}
-                      selectedId={selectedId}
-                      selectedDetail={selectedDetail}
-                      liveEvents={liveEvents}
-                      onSelectIncident={(id) => {
-                        setSelectedId(id);
-                        void loadIncidentDetail(id);
-                      }}
-                    />
-                  </div>
-                  <div className="lg:col-span-7 min-w-0">
-                    <TriageReportGate
-                      detail={selectedDetail}
-                      submittingDecision={submittingDecision}
-                      onApprove={(id, actor, comment) => void handleApprove(id, actor, comment)}
-                      onReject={(id, actor, comment) => void handleReject(id, actor, comment)}
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {activePage === "analyzer" && (
-              <RepoLogAnalyzerPage
+              <IncidentsTriageTab
                 activeRepo={activeRepo}
-                connectedRepos={connectedRepos}
-                onInspectRepo={handleInspectRepo}
-                onAnalyzeIncident={handleAnalyzeCustomIncident}
-                onNavigate={handleSelectPage}
-              />
-            )}
-
-            {activePage === "chaos" && (
-              <ChaosControlPanel
+                incidents={incidents}
+                selectedId={selectedId}
+                selectedDetail={selectedDetail}
+                liveEvents={liveEvents}
+                submittingDecision={submittingDecision}
+                demoScenarios={demoScenarios}
                 chaosStatus={chaosStatus}
                 busyFault={busyFault}
+                busyAction={busySentinel2}
+                onSelectIncident={(id) => {
+                  setSelectedId(id);
+                  void loadIncidentDetail(id);
+                }}
+                onApprove={(id, actor, comment) => void handleApprove(id, actor, comment)}
+                onReject={(id, actor, comment) => void handleReject(id, actor, comment)}
+                onAnalyzeCustomIncident={handleAnalyzeCustomIncident}
+                onTriggerSample={handleTriggerSample}
                 onInjectFault={(faultId) => void handleInjectFault(faultId)}
-                onResetAll={() => void handleResetChaos()}
+                onResetChaos={() => void handleResetChaos()}
                 onToggleTraffic={(enabled, mode) => void handleToggleTraffic(enabled, mode)}
               />
             )}
 
             {activePage === "remediation" && (
-              <RemediationCenterTab
+              <RemediationWorkspaceTab
+                activeRepo={activeRepo}
                 selectedIncident={selectedIncidentSummary}
                 remediations={remediations}
                 prs={prs}
+                executions={executions}
+                k8sState={k8sState}
                 busy={busySentinel2}
                 onGenerate={(incidentId, remType) =>
                   void withBusyAction("Generate remediation", async () => {
                     await api.generateRemediation?.(incidentId, remType);
                   })
                 }
-                onApprove={(proposalId, actor, comment, hash) =>
+                onApprovePatch={(proposalId, actor, comment, hash) =>
                   void withBusyAction("Approve remediation", async () => {
                     await api.approveRemediation?.(proposalId, {
                       actor,
@@ -892,7 +1087,7 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
                     });
                   })
                 }
-                onReject={(proposalId, actor, comment, hash) =>
+                onRejectPatch={(proposalId, actor, comment, hash) =>
                   void withBusyAction("Reject remediation", async () => {
                     await api.rejectRemediation?.(proposalId, {
                       actor,
@@ -910,21 +1105,12 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
                     });
                   })
                 }
-              />
-            )}
-
-            {activePage === "execution" && (
-              <ExecutionCenterTab
-                selectedIncident={selectedIncidentSummary}
-                executions={executions}
-                k8sState={k8sState}
-                busy={busySentinel2}
-                onPropose={(body) =>
+                onProposeExecution={(body) =>
                   void withBusyAction("Propose execution", async () => {
                     await api.proposeExecution?.(body);
                   })
                 }
-                onApprove={(executionId, actor, reason, hash) =>
+                onApproveExecution={(executionId, actor, reason, hash) =>
                   void withBusyAction("Approve execution", async () => {
                     await api.approveExecution?.(executionId, {
                       actor,
@@ -933,7 +1119,7 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
                     });
                   })
                 }
-                onReject={(executionId, actor, reason) =>
+                onRejectExecution={(executionId, actor, reason) =>
                   void withBusyAction("Reject execution", async () => {
                     await api.rejectExecution?.(executionId, { actor, reason });
                   })
@@ -942,6 +1128,33 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
                   void withBusyAction("Execute remediation", async () => {
                     await api.runExecution?.(executionId);
                   })
+                }
+              />
+            )}
+
+            {activePage === "postmortems" && (
+              <PostmortemCenterTab
+                selectedIncident={selectedIncidentSummary}
+                postmortems={postmortems}
+                analytics={pmAnalytics}
+                busy={busySentinel2}
+                serverlessMode={isServerlessMode}
+                onDownloadClient={(pm, fmt) =>
+                  (api.downloadPostmortemClient ?? sentinelApi.downloadPostmortemClient)(pm, fmt)
+                }
+                onGenerate={(incidentId) =>
+                  void withBusyAction("Generate postmortem", async () => {
+                    const inc = incidents.find((i) => i.incident_id === incidentId);
+                    if (inc?.is_simulated && api.generateDemoPostmortem) {
+                      await api.generateDemoPostmortem(incidentId);
+                    } else {
+                      await api.generatePostmortem?.(incidentId);
+                    }
+                  })
+                }
+                exportUrl={(incidentId, fmt) =>
+                  api.postmortemExportUrl?.(incidentId, fmt) ??
+                  `/api/sentinel/incidents/${incidentId}/postmortem/export?format=${fmt}`
                 }
               />
             )}
@@ -961,11 +1174,9 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
                 isLiveModeConfigured={isAwsLiveMode()}
                 loading={loadingAws}
                 onRefresh={() => void loadAwsData()}
-                onRunPipeline={async (sid) => {
-                  const res = await (api.runAwsPipeline?.(sid) ?? Promise.resolve(null));
-                  syncLocalWorkspaceSignals();
-                  return res;
-                }}
+                onRunPipeline={async (sid) =>
+                  await (api.runAwsPipeline?.(sid) ?? Promise.resolve(null))
+                }
                 onSimulateDlq={async () =>
                   await (api.simulateAwsDlq?.() ?? Promise.resolve(null))
                 }
@@ -978,52 +1189,17 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
               />
             )}
 
-            {activePage === "postmortems" && (
-              <PostmortemCenterTab
-                selectedIncident={selectedIncidentSummary}
-                postmortems={postmortems}
-                analytics={pmAnalytics}
-                busy={busySentinel2}
-                serverlessMode={isServerlessMode}
-                onDownloadClient={(pm, fmt) =>
-                  (api.downloadPostmortemClient ?? sentinelApi.downloadPostmortemClient)(pm, fmt)
-                }
-                onGenerate={(incidentId) =>
-                  void withBusyAction("Generate postmortem", async () => {
-                    const inc = incidents.find((i) => i.incident_id === incidentId);
-                    if (
-                      inc?.is_simulated &&
-                      api.generateDemoPostmortem
-                    ) {
-                      await api.generateDemoPostmortem(incidentId);
-                    } else {
-                      await api.generatePostmortem?.(incidentId);
-                    }
-                  })
-                }
-                exportUrl={(incidentId, fmt) =>
-                  api.postmortemExportUrl?.(incidentId, fmt) ??
-                  `/api/sentinel/incidents/${incidentId}/postmortem/export?format=${fmt}`
-                }
-              />
-            )}
-
-            {activePage === "evals" && (
-              <EvalScorecardTab
+            {activePage === "settings" && (
+              <EvalsAndSettingsTab
                 evalReport={evalReport}
                 benchmarkReport={benchmarkReport}
                 benchmarkHistory={benchmarkHistory}
-                loading={loadingEvals}
-                onRefresh={() => void loadEvals()}
-              />
-            )}
-
-            {activePage === "integrations" && (
-              <IntegrationsTab
-                data={integrationsData}
-                loading={loadingIntegrations}
-                onRefresh={() => void loadIntegrations()}
+                loadingEvals={loadingEvals}
+                onRefreshEvals={() => void loadEvals()}
+                integrationsData={integrationsData}
+                loadingIntegrations={loadingIntegrations}
                 backendReachable={backendReachable}
+                onRefreshIntegrations={() => void loadIntegrations()}
                 onConfigureBackend={async (url) => {
                   const res = await configureBackendApiUrl(url);
                   setBackendReachable(res.reachable);
@@ -1041,6 +1217,7 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
                 onResetWorkspace={() => {
                   (api.resetSandboxWorkspace ?? sentinelApi.resetSandboxWorkspace)();
                   setSelectedId(null);
+                  setSelectedDetail(null);
                   void refreshAll();
                 }}
               />
@@ -1065,6 +1242,11 @@ export const App: React.FC<AppProps> = ({ api = sentinelApi }) => {
           setSelectedId(id);
           void loadIncidentDetail(id);
         }}
+        onSwitchRepo={() => {
+          setConnectError(null);
+          setStage("connect");
+        }}
+        onSignOut={() => void handleLogout()}
       />
     </div>
   );

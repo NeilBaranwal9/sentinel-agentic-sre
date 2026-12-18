@@ -69,7 +69,7 @@ export const LiveInvestigationView: React.FC<Props> = ({
                 onClick={() => setSeverityFilter(sev)}
                 className={`h-7 px-2.5 rounded text-xs font-medium capitalize ${
                   severityFilter === sev
-                    ? "bg-sky-600 text-white"
+                    ? "bg-sky-700 text-white"
                     : "cs-raised cs-text-secondary hover:cs-text"
                 }`}
               >

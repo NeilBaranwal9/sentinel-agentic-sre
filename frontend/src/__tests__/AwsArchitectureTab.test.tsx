@@ -44,7 +44,7 @@ describe("AWS & LocalStack Architecture Tab", () => {
       runAwsPipeline,
     };
 
-    render(<App api={mockApi} />);
+    render(<App api={mockApi} initialStage="workspace" />);
 
     expect(
       screen.getAllByText(/LOCAL AWS EMULATION — NO AWS RESOURCES DEPLOYED/i).length
@@ -54,7 +54,7 @@ describe("AWS & LocalStack Architecture Tab", () => {
     ).toBeGreaterThanOrEqual(1);
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: /AWS & LocalStack/i }));
+    await user.click(screen.getByRole("button", { name: /^Live AWS Stack$/i }));
 
     await waitFor(() =>
       expect(screen.getByText(/Interactive Event Pipeline/i)).toBeInTheDocument()

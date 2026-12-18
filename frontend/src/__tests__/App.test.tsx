@@ -190,16 +190,17 @@ describe("Sentinel UI", () => {
     };
 
     const user = userEvent.setup();
-    render(<App api={mockApi} />);
+    render(<App api={mockApi} initialStage="workspace" />);
 
-    // Chaos Simulator tab -> Chaos Controls & active fault badge rendered
+    // Incidents & Log Triage tab -> Chaos Simulator sub-tab -> inject fault
+    await user.click(screen.getByRole("button", { name: /Incidents & Log Triage/i }));
     await user.click(screen.getByRole("button", { name: /Chaos Simulator/i }));
     expect(await screen.findByText("DB Pool Exhaustion")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /N\+1 SQL Regression/i }));
     await waitFor(() => expect(mockApi.injectFault).toHaveBeenCalledWith("n_plus_one_query"));
 
-    // Incident Command tab -> Live Investigation MCP tool traces rendered
-    await user.click(screen.getByRole("button", { name: /Incident Command/i }));
+    // Return to Investigation Queue -> Live Investigation MCP tool traces rendered
+    await user.click(screen.getByRole("button", { name: /Investigation Queue/i }));
     expect(await screen.findByText("get_trace_details")).toBeInTheDocument();
 
     // Triage Report & clickable Jaeger link rendered
@@ -223,8 +224,8 @@ describe("Sentinel UI", () => {
     );
     expect(await screen.findByText(/Finalized by/i)).toBeInTheDocument();
 
-    // Switch to Eval Scorecard tab
-    await user.click(screen.getByRole("button", { name: /Eval Scorecard/i }));
+    // Switch to Evals & Settings -> Eval Scorecard
+    await user.click(screen.getByRole("button", { name: /Evals & Settings/i }));
     expect(await screen.findByText(/Multi-Axis Evaluation Scorecard/i)).toBeInTheDocument();
     expect(screen.getByText("Diagnostic Accuracy")).toBeInTheDocument();
     expect(screen.getAllByText("100.0%").length).toBeGreaterThanOrEqual(2);

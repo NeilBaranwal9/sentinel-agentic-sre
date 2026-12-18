@@ -22,6 +22,8 @@ interface Props {
   remediations: RemediationProposal[];
   prs: GitHubPRRecord[];
   busy: boolean;
+  defaultRepoSlug?: string;
+  defaultBaseBranch?: string;
   onGenerate: (incidentId: string, remediationType?: RemediationType) => void;
   onApprove: (proposalId: string, actor: string, comment: string, hash: string) => void;
   onReject: (proposalId: string, actor: string, comment: string, hash: string) => void;
@@ -42,6 +44,8 @@ export const RemediationCenterTab: React.FC<Props> = ({
   remediations,
   prs,
   busy,
+  defaultRepoSlug = "",
+  defaultBaseBranch = "main",
   onGenerate,
   onApprove,
   onReject,
@@ -50,8 +54,8 @@ export const RemediationCenterTab: React.FC<Props> = ({
   const [remType, setRemType] = useState<RemediationType>("db_pool_config");
   const [actor, setActor] = useState("principal-sre");
   const [comment, setComment] = useState("");
-  const [repoSlug, setRepoSlug] = useState("");
-  const [baseBranch, setBaseBranch] = useState("main");
+  const [repoSlug, setRepoSlug] = useState(defaultRepoSlug);
+  const [baseBranch, setBaseBranch] = useState(defaultBaseBranch);
 
   const activeProposal = remediations[0] ?? null;
 
@@ -86,7 +90,7 @@ export const RemediationCenterTab: React.FC<Props> = ({
               type="button"
               disabled={busy || !selectedIncident}
               onClick={() => selectedIncident && onGenerate(selectedIncident.incident_id, remType)}
-              className="h-8 inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-40"
+              className="h-8 inline-flex items-center gap-1.5 rounded-md bg-sky-700 px-3 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-40"
             >
               <GitBranch className="h-3.5 w-3.5" />
               Generate &amp; Validate Patch
@@ -255,7 +259,7 @@ export const RemediationCenterTab: React.FC<Props> = ({
                   onClick={() =>
                     onCreatePR(activeProposal.proposal_id, repoSlug, baseBranch || "main", actor)
                   }
-                  className="h-8 w-full rounded bg-sky-600 px-3 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-40"
+                  className="h-8 w-full rounded bg-sky-700 px-3 text-xs font-semibold text-white hover:bg-sky-800 disabled:opacity-40"
                 >
                   Open GitHub Draft PR
                 </button>

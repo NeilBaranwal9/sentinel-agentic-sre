@@ -126,7 +126,7 @@ export const IntegrationsTab: React.FC<Props> = ({
                 <button
                   type="submit"
                   disabled={testingBackend}
-                  className="h-8 px-3 rounded bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold disabled:opacity-50 shrink-0"
+                  className="h-8 px-3 rounded bg-sky-700 hover:bg-sky-800 text-white text-xs font-semibold disabled:opacity-50 shrink-0"
                 >
                   {testingBackend ? "Testing..." : "Test & Connect"}
                 </button>

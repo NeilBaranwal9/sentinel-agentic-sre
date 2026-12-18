@@ -139,13 +139,43 @@ describe("LIVE AWS Dashboard State & Explicit Failure Handling", () => {
       })),
     };
 
-    render(<App api={mockApi} />);
+    render(<App api={mockApi} initialStage="workspace" />);
     await waitFor(() => expect(screen.getAllByText(/^LIVE AWS$/i).length).toBeGreaterThanOrEqual(1));
     expect(screen.getByText(/1234\*\*\*\*9012/)).toBeInTheDocument();
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: /Live AWS Cloud/i }));
+    await user.click(screen.getByRole("button", { name: /^Live AWS Stack$/i }));
     expect(await screen.findByText(/sentinel-live-artifacts-123456789012/)).toBeInTheDocument();
+  });
+
+  it("never calls /api/aws/* during Login or Connect Repo stages", async () => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    const getAwsStatus = vi.fn(async () => {
+      throw new Error("Should not be called before entering workspace");
+    });
+    const mockApi: SentinelApiLike = {
+      getChaosStatus: vi.fn(async () => STATIC_CHAOS_STATUS),
+      injectFault: vi.fn(async () => ({})),
+      resetChaos: vi.fn(async () => ({})),
+      toggleTraffic: vi.fn(async () => ({})),
+      listIncidents: vi.fn(async () => STATIC_INCIDENTS),
+      getIncident: vi.fn(async () => STATIC_INCIDENT_DETAILS["demo-db-pool"]),
+      approveIncident: vi.fn(async () => STATIC_INCIDENT_DETAILS["demo-db-pool"]),
+      rejectIncident: vi.fn(async () => STATIC_INCIDENT_DETAILS["demo-db-pool"]),
+      getLatestEvals: vi.fn(async () => STATIC_EVAL_REPORT),
+      subscribeIncidentStream: vi.fn(() => () => {}),
+      getAwsStatus,
+    };
+
+    const user = userEvent.setup();
+    render(<App api={mockApi} />);
+    expect(screen.getByText(/Sign in to Sentinel/i)).toBeInTheDocument();
+    expect(getAwsStatus).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: /Continue as Guest/i }));
+    expect(await screen.findByText(/Which repository should Sentinel analyze\?/i)).toBeInTheDocument();
+    expect(getAwsStatus).not.toHaveBeenCalled();
   });
 
   it("never falls back to static fixtures or claims LIVE AWS when backend status rejects", async () => {
@@ -167,9 +197,9 @@ describe("LIVE AWS Dashboard State & Explicit Failure Handling", () => {
       }),
     };
 
-    render(<App api={mockApi} />);
+    render(<App api={mockApi} initialStage="workspace" />);
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: /AWS & LocalStack/i }));
+    await user.click(screen.getByRole("button", { name: /^Live AWS Stack$/i }));
     expect(await screen.findByText(/HTTP 503: AWS credentials expired/i)).toBeInTheDocument();
     expect(screen.queryByText(/^LIVE AWS$/)).not.toBeInTheDocument();
   });

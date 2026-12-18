@@ -4,7 +4,6 @@ import {
   downloadTextFile,
 } from "../lib/analyzer";
 import {
-  createInitialWorkspaceState,
   getStoredApiBaseUrl,
   getStoredGitHubPat,
   loadWorkspaceState,
@@ -592,7 +591,7 @@ export const sentinelApi = {
         probe.baseUrl,
       );
     }
-    return wsListIncidents().slice(0, limit);
+    return wsListIncidents(loadWorkspaceState().activeRepoFullName).slice(0, limit);
   },
 
   async getIncident(incidentId: string): Promise<IncidentDetailResponse> {
@@ -605,12 +604,12 @@ export const sentinelApi = {
     }
     const found = wsGetIncidentDetail(incidentId);
     if (found) return found;
-    const fallback = wsListIncidents()[0];
+    const fallback = wsListIncidents(loadWorkspaceState().activeRepoFullName)[0];
     if (fallback) {
       const detail = wsGetIncidentDetail(fallback.incident_id);
       if (detail) return detail;
     }
-    return createInitialWorkspaceState().incidents["sample-db-pool"];
+    throw new Error(`Incident '${incidentId}' not found in current repository workspace.`);
   },
 
   async approveIncident(
@@ -676,7 +675,7 @@ export const sentinelApi = {
         probe.baseUrl,
       );
     }
-    const all = wsListRemediations();
+    const all = wsListRemediations(loadWorkspaceState().activeRepoFullName);
     return incidentId ? all.filter((r) => r.incident_id === incidentId) : all;
   },
 
@@ -860,7 +859,7 @@ export const sentinelApi = {
     if (probe.reachable) {
       return requestBackendJson<PostmortemRecord[]>("/api/sentinel/postmortems", probe.baseUrl);
     }
-    return wsListPostmortems().items;
+    return wsListPostmortems(loadWorkspaceState().activeRepoFullName).items;
   },
 
   async generatePostmortem(incidentId: string): Promise<PostmortemRecord> {
@@ -883,7 +882,7 @@ export const sentinelApi = {
         probe.baseUrl,
       );
     }
-    return wsListPostmortems().analytics;
+    return wsListPostmortems(loadWorkspaceState().activeRepoFullName).analytics;
   },
 
   postmortemExportUrl(incidentId: string, format: "md" | "pdf"): string {

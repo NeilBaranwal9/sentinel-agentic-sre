@@ -116,7 +116,7 @@ export const EvalScorecardTab: React.FC<Props> = ({
               onClick={() => setStatusFilter(st)}
               className={`h-8 px-3 rounded text-xs font-medium capitalize ${
                 statusFilter === st
-                  ? "bg-sky-600 text-white"
+                  ? "bg-sky-700 text-white"
                   : "cs-raised cs-text-secondary hover:cs-text"
               }`}
             >
